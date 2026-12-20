@@ -1,0 +1,14 @@
+# Build output
+build/
+DerivedData/
+
+# Local backups
+backup/
+
+# Personal signing settings (copy Local.xcconfig.example)
+Local.xcconfig
+
+# Xcode user state
+xcuserdata/
+*.xcuserstate
+.DS_Store
