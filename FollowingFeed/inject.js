@@ -152,7 +152,14 @@
     }
     /* Friends tab: hide Instagram's feed, show our list of friends' posts. */
     html[data-ff-friends] main article:not(.ff-post),
-    html[data-ff-friends] main [data-visualcompletion="loading-state"],
+    html[data-ff-friends] main [data-visualcompletion="loading-state"] { visibility: hidden !important; opacity: 0 !important; }
+    /* Until it can sleep (see showFriends), Instagram's feed stays laid out,
+       unseen, with our list floating over it. It loads more when a marker at
+       the end of the page comes near, and the Friends check is copied from
+       that request: with our list in the way, it was never sent. */
+    html[data-ff-friends] #ff-friends-view ~ * { visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }
+    html[data-ff-friends]:not([data-ff-asleep]) #ff-friends-view { position: absolute; left: 0; right: 0; z-index: 1; }
+    html[data-ff-asleep] #ff-friends-view ~ *,
     html:not([data-ff-friends]) #ff-friends-view,
     html:not([data-ff-friends]) #ff-friends-note { display: none !important; }
     /* Friend posts, drawn like the feed's posts. Off-screen cards skip
@@ -414,11 +421,14 @@
 
   // For a label that isn't inside an <article>, climb to the largest ancestor
   // that still doesn't contain any other feed post: that's the feed "slot".
+  // Only Instagram's own posts count. It takes off-screen posts off the page,
+  // so there may be none around; our Friends list's posts must not stand in for
+  // them, or the "slot" would be Instagram's whole feed.
   function feedSlot(el) {
     let node = el;
     while (node.parentElement && node.parentElement !== document.body) {
       const parent = node.parentElement;
-      for (const article of parent.querySelectorAll('article')) {
+      for (const article of parent.querySelectorAll('article:not(.ff-post)')) {
         if (!node.contains(article)) return node;
       }
       node = parent;
@@ -430,8 +440,25 @@
     if (el && !el.hasAttribute('data-ff-hide')) el.setAttribute('data-ff-hide', '');
   }
 
+  // Instagram can reuse a hidden element for something else (even for the list
+  // of posts itself). Show it again once the label it was hidden for is gone.
+  function unhideReused() {
+    for (const el of document.querySelectorAll('[data-ff-hide]')) {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let labelled = false;
+      let node;
+      while (!labelled && (node = walker.nextNode())) {
+        const text = node.nodeValue.trim();
+        labelled = FEED_LABELS.has(text) || NAG_LABELS.has(text);
+      }
+      const posts = el.querySelectorAll('article:not(.ff-post)').length;
+      if (!labelled || (posts && el.tagName !== 'ARTICLE')) el.removeAttribute('data-ff-hide');
+    }
+  }
+
   function scan() {
     if (!document.body) return;
+    unhideReused();
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     const feedHits = [];
     const nagHits = [];
@@ -1180,15 +1207,18 @@
   // Tapping one opens Instagram's normal post page.
   const TAB_KEY = 'ffTab';
   const FOLLOWERS_KEY = 'ffFollowers';
-  const FOLLOWERS_MAX_AGE = 3 * 24 * 3600 * 1000;
+  const FOLLOWERS_MAX_AGE = 24 * 3600 * 1000; // older: still used, but refreshed in the background
   let followers = null;          // Set of usernames who follow you
   let followersLoading = false;
   let followersFailed = false;
   let followersChecked = 0;
+  let followersTriedAt = 0;
+  let followersAt = 0;
 
   // Template of Instagram's own "load more of the Following feed" request
   // (it carries the page's session tokens). Captured as Instagram makes it.
   let feedRequestTemplate = null;
+  const FEED_TIMEOUT = 30 * 1000;
   const origOpen = XMLHttpRequest.prototype.open;
   const origSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function (method, url) {
@@ -1212,6 +1242,14 @@
           /fb_api_req_friendly_name=PolarisFeedRoot/.test(body)) {
         const vars = JSON.parse(new URLSearchParams(body).get('variables') || '{}');
         if (vars.variant === 'following') {
+          // Instagram retries a failed "load more", but waits forever for one
+          // that never answers (say, a dropped connection), and the feed just
+          // stops. Give up on those after a while so that it does retry.
+          if (!this.timeout) this.timeout = FEED_TIMEOUT;
+          // Anything Following shows, Friends must show too.
+          this.addEventListener('load', () => {
+            try { harvestFeedPage(parseFeedResponse(this.responseText)); } catch (_) {}
+          });
           const haveTemplate = !!feedRequestTemplate;
           feedRequestTemplate = body;
           if (haveTemplate && document.documentElement.hasAttribute('data-ff-friends')) {
@@ -1225,15 +1263,19 @@
     return origSend.apply(this, arguments);
   };
 
-  // posts: friend posts found so far, newest first. cursor: where to continue
-  // paging back in time. newestSeen: timestamp of the newest feed post we've
-  // looked at, so a later visit only needs to check what's new since then.
+  // posts: friend posts found so far, newest first.
+  // segments: stretches of the feed already checked, newest first. Each is
+  // { top, bottom, cursor, end }: from time `top` back to `bottom`, with the
+  // cursor to continue below it (end: nothing below). Whatever lies between
+  // two segments hasn't been checked yet, so an interrupted check leaves a gap
+  // we know about and fill in later, never one we forget.
+  // skipped: authors passed over because they don't follow you.
   const FRIENDS_CACHE_KEY = 'ffFriendsCache';
-  const FRIENDS_CACHE_MAX_AGE = 3 * 24 * 3600 * 1000;
+  const FRIENDS_CACHE_MAX_AGE = 7 * 24 * 3600 * 1000;
   const FRIENDS_LOOKBACK = 7 * 24 * 3600; // seconds: don't dig further back than a week
   const friendsFeed = {
-    posts: [], cursor: null, done: false, newestSeen: 0, oldestSeen: 0,
-    scanned: 0, loading: false, error: '', restored: false,
+    posts: [], segments: [], skipped: new Set(), checkedTo: 0,
+    done: false, loading: false, error: '', restored: false,
   };
 
   // Keep only what the cards need, so the cache stays small.
@@ -1264,8 +1306,7 @@
     const st = friendsFeed;
     try {
       localStorage.setItem(FRIENDS_CACHE_KEY, JSON.stringify({
-        savedAt: Date.now(), posts: st.posts, cursor: st.cursor, done: st.done,
-        newestSeen: st.newestSeen, oldestSeen: st.oldestSeen,
+        savedAt: Date.now(), posts: st.posts, segments: st.segments, skipped: [...st.skipped],
       }));
     } catch (_) {}
   }
@@ -1278,15 +1319,11 @@
       const c = JSON.parse(localStorage.getItem(FRIENDS_CACHE_KEY) || 'null');
       if (!c || Date.now() - c.savedAt > FRIENDS_CACHE_MAX_AGE) return;
       const cutoff = Date.now() / 1000 - FRIENDS_LOOKBACK;
-      // A saved position more than a few hours old probably won't work any more.
-      const fresh = Date.now() - c.savedAt < 6 * 3600 * 1000;
-      Object.assign(st, {
-        posts: (c.posts || []).filter((p) => p.taken_at >= cutoff),
-        cursor: fresh ? c.cursor : null,
-        done: fresh ? c.done : true,
-        newestSeen: c.newestSeen || 0,
-        oldestSeen: c.oldestSeen || 0,
-      });
+      st.posts = (c.posts || []).filter((p) => p.taken_at >= cutoff);
+      // Caches from before segments existed have none, so the week is rechecked.
+      st.segments = (c.segments || []).filter((g) => g.top >= cutoff);
+      st.skipped = new Set(c.skipped || []);
+      rerenderFriendPosts();
     } catch (_) {}
   }
 
@@ -1303,6 +1340,7 @@
     const bar = document.getElementById('ff-tabbar');
     const barTop = bar ? bar.getBoundingClientRect().top + scrollY : 0;
     updateFriends();
+    if (tab === 'friends') checkNewestPosts();
     if (scrollY > barTop) window.scrollTo(0, barTop);
     if (from === tab) return;
     // Slide the new list in from the side its tab is on.
@@ -1323,15 +1361,32 @@
   }
 
   function loadFollowers() {
-    if (followersLoading || (followers && !followersFailed)) return;
-    try {
-      const cached = JSON.parse(localStorage.getItem(FOLLOWERS_KEY) || 'null');
-      if (cached && Date.now() - cached.at < FOLLOWERS_MAX_AGE) {
-        followers = new Set(cached.users);
-        return;
-      }
-    } catch (_) {}
+    if (followersLoading) return;
+    if (!followers) {
+      try {
+        const cached = JSON.parse(localStorage.getItem(FOLLOWERS_KEY) || 'null');
+        if (cached) {
+          followers = new Set(cached.users);
+          followersAt = cached.at;
+        }
+      } catch (_) {}
+    }
+    if (followers && Date.now() - followersAt < FOLLOWERS_MAX_AGE) return;
+    if (Date.now() - followersTriedAt < 5 * 60 * 1000) return;
+    followersTriedAt = Date.now();
     fetchFollowers();
+  }
+
+  // Someone we passed over has followed you back since: check the week again,
+  // as their posts were skipped.
+  function recheckIfNewFriends() {
+    const st = friendsFeed;
+    restoreFriendsCache();
+    if (![...st.skipped].some((name) => followers.has(name))) return;
+    st.segments = [];
+    st.skipped = new Set();
+    scannerStartedAt = 0;
+    scanGeneration++;
   }
 
   async function fetchFollowers() {
@@ -1357,6 +1412,8 @@
         await new Promise((r) => setTimeout(r, 250)); // be gentle
       } while (maxId && pages < 400);
       followers = new Set(users);
+      followersAt = Date.now();
+      recheckIfNewFriends();
       try { localStorage.setItem(FOLLOWERS_KEY, JSON.stringify({ at: Date.now(), users })); } catch (_) {}
     } catch (_) {
       followersFailed = true;
@@ -1399,7 +1456,12 @@
       body: params.toString(),
     });
     if (!res.ok) throw new Error(String(res.status));
-    const text = await res.text();
+    const conn = parseFeedResponse(await res.text());
+    if (!conn) throw new Error('unexpected response');
+    return conn;
+  }
+
+  function parseFeedResponse(text) {
     // The response can be several JSON chunks, one per line.
     for (const line of text.replace(/^for \(;;\);/, '').split('\n')) {
       try {
@@ -1407,20 +1469,51 @@
         if (conn) return conn;
       } catch (_) {}
     }
-    throw new Error('unexpected response');
+    return null;
   }
 
+  // Judge each author separately: on a post made together, the first author can
+  // be someone you don't follow while the other one is your friend.
   function isFriendPost(m) {
-    if (!m || !m.user || m.ad_id || m.user.friendship_status?.following === false) return false;
-    const authors = [m.user.username, ...(m.coauthor_producers || []).map((u) => u.username)];
-    return authors.some((name) => followers.has(name));
+    if (!m || !m.user || m.ad_id) return false;
+    return [m.user, ...(m.coauthor_producers || [])]
+      .some((u) => followers.has(u.username) && u.friendship_status?.following !== false);
   }
 
-  function considerPost(m, newPosts) {
-    friendsFeed.scanned++;
-    if (isFriendPost(m) && !friendsFeed.posts.some((p) => p.pk === m.pk) && !newPosts.some((p) => p.pk === m.pk)) {
-      newPosts.push(trimMedia(m));
+  // Add the friends' posts among these to the list, in date order.
+  function addFriendPosts(medias) {
+    const st = friendsFeed;
+    const found = [];
+    for (const m of medias) {
+      if (!m || !m.user || m.ad_id) continue;
+      if (!isFriendPost(m)) {
+        for (const u of [m.user, ...(m.coauthor_producers || [])]) if (!followers.has(u.username)) st.skipped.add(u.username);
+        continue;
+      }
+      if (m.taken_at < Date.now() / 1000 - FRIENDS_LOOKBACK) continue;
+      if (st.posts.some((p) => p.pk === m.pk)) continue;
+      const post = trimMedia(m);
+      let i = st.posts.findIndex((p) => p.taken_at < post.taken_at);
+      if (i < 0) i = st.posts.length;
+      st.posts.splice(i, 0, post);
+      found.push([post, i]);
     }
+    if (found.length) insertFriendCards(found);
+    return found.length;
+  }
+
+  const feedMedias = (conn) => (conn.edges || []).map((e) => e.node && e.node.media).filter(Boolean);
+
+  // Posts Instagram loaded for its own Following list.
+  let harvestWaiting = []; // seen before we knew who your followers are
+  function harvestFeedPage(conn) {
+    if (!conn) return;
+    harvestWaiting.push(...feedMedias(conn));
+    if (!followers) return;
+    restoreFriendsCache();
+    const medias = harvestWaiting;
+    harvestWaiting = [];
+    if (addFriendPosts(medias)) saveFriendsCache();
   }
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1432,26 +1525,29 @@
   let scannerRunning = false;
   let scannerStartedAt = 0;
   let scannerFailures = 0;
+  let scanGeneration = 0;
+  const SCAN_EVERY = 10 * 60 * 1000;
+  const SCAN_OVERLAP = 3600; // seconds
 
   async function runFriendsScanner() {
     const st = friendsFeed;
-    if (scannerRunning || !followers || followersLoading) return;
-    if (Date.now() - scannerStartedAt < 10 * 60 * 1000) return; // check for new posts every 10 min at most
+    if (scannerRunning || !followers) return;
+    if (Date.now() - scannerStartedAt < SCAN_EVERY) return; // check for new posts every 10 min at most
     scannerRunning = true;
     scannerStartedAt = Date.now();
     st.loading = true;
     st.error = '';
     restoreFriendsCache();
-    rerenderFriendPosts();
+    harvestFeedPage({});
     renderFriendsStatus();
     try {
       if (!(await ensureFeedTemplate())) throw new Error('no template');
-      if (st.newestSeen) await scanNewest();
-      await scanOlder();
+      await scanFeed();
+      scannerFailures = 0;
     } catch (e) {
       window.__ffScanError = String(e && e.message || e); // for debugging from Safari's inspector
       // Try again in a minute; only mention it if it keeps failing.
-      scannerStartedAt = Date.now() - 9 * 60 * 1000;
+      scannerStartedAt = Date.now() - SCAN_EVERY + 60 * 1000;
       if (++scannerFailures >= 3) st.error = "Couldn't check your feed for new posts. Pull down to refresh to try again.";
     } finally {
       st.loading = false;
@@ -1461,64 +1557,111 @@
     }
   }
 
-  // Posts newer than the last scan go on top.
-  async function scanNewest() {
-    const st = friendsFeed;
-    const newPosts = [];
-    let cursor = null;
-    let newest = st.newestSeen;
-    for (let page = 0; page < 60; page++) {
-      const conn = await fetchFeedPage(cursor);
-      let reachedKnown = false;
-      for (const edge of conn.edges || []) {
-        const m = edge.node && edge.node.media;
-        if (!m) continue;
-        if (m.taken_at <= st.newestSeen) { reachedKnown = true; break; }
-        newest = Math.max(newest, m.taken_at);
-        considerPost(m, newPosts);
+  // A quick look at just the newest page, for when you open Friends or pull to
+  // refresh: a post from a minute ago shouldn't wait for the next full check.
+  // Resolves to false if it couldn't look.
+  const TOP_CHECK_EVERY = 20 * 1000;
+  let topCheckedAt = 0;
+  let topCheck = null;
+  function checkNewestPosts({ force = false } = {}) {
+    if (topCheck) return topCheck;
+    if (!followers || !feedRequestTemplate) return Promise.resolve(false); // the full check starts at the top anyway
+    if (!force && Date.now() - topCheckedAt < TOP_CHECK_EVERY) return Promise.resolve(true);
+    topCheckedAt = Date.now();
+    topCheck = (async () => {
+      try {
+        const st = friendsFeed;
+        restoreFriendsCache();
+        const medias = feedMedias(await fetchFeedPage(null));
+        if (!medias.length) return false;
+        if (addFriendPosts(medias)) saveFriendsCache();
+        // More new posts than fit on one page: have the full check get the rest.
+        if (!scannerRunning && !(st.segments[0] && pageTime(medias) <= st.segments[0].top)) scannerStartedAt = 0;
+        return true;
+      } catch (_) {
+        topCheckedAt = 0;
+        return false;
+      } finally {
+        topCheck = null;
       }
-      cursor = conn.page_info?.end_cursor || null;
-      if (reachedKnown || !conn.page_info?.has_next_page || !cursor) break;
-      renderFriendsStatus();
-      await sleep(1200);
-    }
-    st.newestSeen = newest;
-    if (newPosts.length) {
-      st.posts = [...newPosts, ...st.posts].sort((x, y) => y.taken_at - x.taken_at);
-      rerenderFriendPosts();
-    }
-    saveFriendsCache();
+    })();
+    return topCheck;
   }
 
-  // Then keep going back in time until a week back.
-  async function scanOlder() {
+  // Where in time a page of the feed is. Instagram's order isn't strict (a post
+  // can turn up hours away from its neighbours), so go by the middle one
+  // instead of letting a single stray post decide.
+  function pageTime(medias) {
+    const times = medias.filter((m) => !m.ad_id).map((m) => m.taken_at).sort((a, b) => a - b);
+    return times.length ? times[times.length >> 1] : 0;
+  }
+
+  // Walk down from the top of the feed to a week back, jumping over stretches
+  // checked before. Every page is kept as soon as it's in.
+  async function scanFeed() {
     const st = friendsFeed;
-    const cutoff = Date.now() / 1000 - FRIENDS_LOOKBACK;
-    while (!st.done) {
+    const generation = scanGeneration;
+    const started = Date.now();
+    const cutoff = () => Date.now() / 1000 - FRIENDS_LOOKBACK;
+    const complete = (g) => g.end || g.bottom <= cutoff();
+    let head = null;
+    st.done = false;
+    while (!head || !complete(head)) {
       if (document.hidden) { await sleep(5000); continue; }
+      // On a long check, start again from the top now and then for new posts;
+      // it jumps straight back to where this one got to.
+      if (head && Date.now() - started > SCAN_EVERY) return;
+
+      // Reached a stretch we've checked (plus some overlap for stray posts)?
+      let jump = null;
+      if (head) {
+        st.segments = st.segments.filter((g) => g === head || g.bottom < head.bottom);
+        const next = st.segments[1];
+        if (next && head.bottom <= next.top - SCAN_OVERLAP) {
+          if (complete(next)) {
+            Object.assign(head, { bottom: next.bottom, cursor: next.cursor, end: next.end });
+            st.segments.splice(1, 1);
+            break;
+          }
+          if (next.cursor) jump = next;
+        }
+      }
+
       let conn;
-      try {
-        conn = await fetchFeedPage(st.cursor);
-      } catch (e) {
-        if (st.cursor) { st.done = true; break; } // saved position expired: keep what we have
-        throw e;
+      if (jump) {
+        try {
+          conn = await fetchFeedPage(jump.cursor);
+          const t = pageTime(feedMedias(conn));
+          if (!t || t > jump.bottom + 6 * 3600) throw new Error('position expired');
+        } catch (e) {
+          if (e instanceof TypeError) throw e; // offline: try again later
+          jump.cursor = null; // expired: walk through that stretch instead
+          await sleep(1500);
+          continue;
+        }
+      } else {
+        conn = await fetchFeedPage(head ? head.cursor : null);
       }
-      const newPosts = [];
-      for (const edge of conn.edges || []) {
-        const m = edge.node && edge.node.media;
-        if (!m) continue;
-        st.newestSeen = Math.max(st.newestSeen, m.taken_at);
-        st.oldestSeen = Math.min(st.oldestSeen || m.taken_at, m.taken_at);
-        if (m.taken_at < cutoff) { st.done = true; break; }
-        considerPost(m, newPosts);
+      if (generation !== scanGeneration) return;
+
+      const medias = feedMedias(conn);
+      const time = pageTime(medias);
+      addFriendPosts(medias);
+      if (!head) {
+        if (!time) throw new Error('empty feed');
+        head = { top: time, bottom: time, cursor: null, end: false };
+        st.segments.unshift(head);
       }
-      for (const m of newPosts) { st.posts.push(m); appendFriendPost(m); }
-      st.cursor = conn.page_info?.end_cursor || null;
-      if (!conn.page_info?.has_next_page || !st.cursor) st.done = true;
+      if (jump) st.segments.splice(st.segments.indexOf(jump), 1);
+      if (time) head.bottom = Math.min(head.bottom, time, jump ? jump.bottom : Infinity);
+      head.cursor = conn.page_info?.end_cursor || null;
+      head.end = !conn.page_info?.has_next_page || !head.cursor;
+      st.checkedTo = head.bottom;
       saveFriendsCache();
       renderFriendsStatus();
       await sleep(1500); // be gentle
     }
+    st.done = true;
   }
 
   // ---- Drawing friend posts ----
@@ -1937,9 +2080,18 @@
     friendsList.replaceChildren(...friendsFeed.posts.map(friendPostCard));
   }
 
-  function appendFriendPost(m) {
+  // found: [post, its place in the list], in the order they were added.
+  function insertFriendCards(found) {
     if (!friendsList) return;
-    friendsList.appendChild(friendPostCard(m));
+    // If you've scrolled into the list, keep what you're looking at in place.
+    const reading = document.documentElement.hasAttribute('data-ff-friends') && friendsList.isConnected &&
+      friendsList.getBoundingClientRect().top < 0;
+    const anchor = reading && [...friendsList.children].find((c) => c.getBoundingClientRect().bottom > 0);
+    const before = anchor && anchor.getBoundingClientRect().top;
+    for (const [post, i] of found) friendsList.insertBefore(friendPostCard(post), friendsList.children[i] || null);
+    if (!anchor) return;
+    const moved = anchor.getBoundingClientRect().top - before;
+    if (Math.abs(moved) > 1) window.scrollBy(0, moved);
   }
 
   function renderFriendsStatus() {
@@ -1947,10 +2099,10 @@
     if (!note) return;
     const st = friendsFeed;
     let text = '';
-    if (followersLoading) text = `Finding your friends… (${followersChecked} followers checked)`;
-    else if (followersFailed) text = "Couldn't load your followers list. Pull down to refresh and try again.";
+    if (followersLoading && !followers) text = `Finding your friends… (${followersChecked} followers checked)`;
+    else if (followersFailed && !followers) text = "Couldn't load your followers list. Pull down to refresh and try again.";
     else if (st.error) text = st.error;
-    else if (st.loading && st.oldestSeen) text = `Still checking your feed: back to ${timeAgo(st.oldestSeen)} ago so far.`;
+    else if (st.loading && st.checkedTo) text = `Still checking your feed: back to ${timeAgo(st.checkedTo)} ago so far.`;
     else if (st.loading) text = 'Checking your feed for posts from friends…';
     else if (st.done && !st.posts.length) text = 'No posts from friends in the past week.';
     if (!text && !st.posts.length && !st.done) text = 'Checking your feed for posts from friends…';
@@ -2009,13 +2161,33 @@
   // Set the Friends state the moment the URL changes, before Instagram draws
   // the feed, so coming back never flashes the Following list first.
   function syncFriendsAttr() {
-    document.documentElement.toggleAttribute('data-ff-friends', onFollowingFeed() && currentTab() === 'friends');
+    showFriends(onFollowingFeed() && currentTab() === 'friends');
   }
+
+  // While Friends is showing, Instagram's own feed is hidden, so all its posts
+  // measure 0px tall. It took that as room for more, and on every scroll drew
+  // several more posts nobody could see, freezing the page each time (for ~20s
+  // after coming back from a post). So its feed sleeps meanwhile: it takes no
+  // space and hears no scrolling. Not before we've copied its "load more"
+  // request, though: that takes a feed that's awake.
+  function showFriends(on) {
+    const root = document.documentElement;
+    const wasAsleep = root.hasAttribute('data-ff-asleep');
+    root.toggleAttribute('data-ff-friends', on);
+    root.toggleAttribute('data-ff-asleep', on && !!feedRequestTemplate);
+    // Awake again: have it draw the posts for where the page is now.
+    if (wasAsleep && !on) requestAnimationFrame(() => dispatchEvent(new Event('scroll')));
+  }
+  addEventListener('scroll', (e) => {
+    if ((e.target === document || e.target === window) && document.documentElement.hasAttribute('data-ff-asleep')) {
+      e.stopImmediatePropagation();
+    }
+  }, true);
 
   function updateFriends() {
     const onFeed = onFollowingFeed();
     const friends = onFeed && currentTab() === 'friends';
-    document.documentElement.toggleAttribute('data-ff-friends', friends);
+    showFriends(friends);
     if (!friends && heldFeedSends.length) releaseFeedSends();
     if (!onFeed) return;
     renderTabs();
@@ -2029,7 +2201,7 @@
     // switching tabs is only a style change.
     if (friends || friendsFeed.posts.length) renderFriendsView();
     loadFollowers();
-    if (followers && !followersLoading) runFriendsScanner();
+    if (followers) runFriendsScanner();
     renderFriendsStatus();
   }
 
@@ -2230,7 +2402,7 @@
   }
 
   // What you last tapped, to tell a tab switch or a Back tap from other changes.
-  let lastTap = { at: 0, tab: false };
+  let lastTap = { at: 0, tab: false, back: false };
   let edgeTouchAt = 0;
   addEventListener('touchstart', (e) => {
     const t = e.touches[0];
@@ -2245,6 +2417,9 @@
     if (from.startsWith('/stories/') || to.startsWith('/stories/')) return;
     const recentTap = Date.now() - lastTap.at < 1000;
     if (kind === 'push' && recentTap && lastTap.tab) kind = 'tab';
+    // Some of Instagram's Back buttons open the previous page as a new one
+    // instead of going back in history. It's still Back to whoever tapped it.
+    if (kind === 'push' && recentTap && lastTap.back) kind = 'pop';
     // Back by iOS's edge swipe: it animated already. A Back tap near the
     // edge is still a tap (it comes with a click).
     if (kind === 'pop' && !recentTap && Date.now() - edgeTouchAt < 2000) kind = 'swipe';
@@ -2303,6 +2478,13 @@
   // you tap its "new posts" pill. Resolves once the new feed is up.
   window.__ffRefresh = async () => {
     if (!onFollowingFeed()) return false;
+    // On Friends, refresh our list; Instagram's hidden feed is asleep. If that
+    // fails, returning false reloads the page.
+    if (currentTab() === 'friends') {
+      if (friendsFeed.error) return false;
+      storyTray = null;
+      return checkNewestPosts({ force: true });
+    }
     const r = findRouter();
     if (!r) return false;
     const old = document.querySelector('main article:not(.ff-post)');
@@ -2324,7 +2506,9 @@
     if (!target) return;
     const link = target.closest('a[href]');
     const tab = !!(link && bottomBarOf(link));
-    lastTap = { at: Date.now(), tab };
+    const control = target.closest('a, button, [role="button"]');
+    const back = !tab && !!(control && control.querySelector('svg[aria-label="Back"]'));
+    lastTap = { at: Date.now(), tab, back };
     const like = target.closest('[role="button"], button');
     if (like && like.querySelector('svg[aria-label="Like"]')) haptic('light');
     if (!tab) return;
