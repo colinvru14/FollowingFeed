@@ -73,6 +73,11 @@
     /* Apple's versions of these are showing (section 13). Ours and Instagram's
        keep their place, so we can read from them, but aren't seen. */
     [data-ff-native] { opacity: 0 !important; }
+    [data-ff-clear] { background-color: transparent !important; border-color: transparent !important; box-shadow: none !important; }
+    /* Comments: no tab bar, and the box to write in goes down to the edge. */
+    html[data-ff-comments] [data-ff-no-bar] { display: none !important; }
+    html[data-ff-comments] [data-ff-comments-page] { height: calc(var(--ff-comments-screen, 100dvh) - 45px) !important; max-height: none !important; }
+    html[data-ff-comments] [data-ff-no-gap] { margin-bottom: 0 !important; }
     html[data-ff-profile-hold] body { min-height: var(--ff-profile-hold) !important; }
     [data-ff-native="menu"], [data-ff-native="menu"] * { pointer-events: none !important; }
     /* Room to scroll the last chats clear of the tab bar. */
@@ -679,7 +684,7 @@
     // scroll (dragging past the end of the messages would otherwise slide
     // the header off the top again).
     addEventListener('scroll', () => {
-      if (fittedLayer && keyboardOpen() && window.scrollY !== 0) window.scrollTo(0, 0);
+      if ((fittedLayer || commentsFitted) && keyboardOpen() && window.scrollY !== 0) window.scrollTo(0, 0);
     }, { passive: true });
   }
 
@@ -689,6 +694,7 @@
   // top. Instead, shrink that layer to the space above the keyboard and keep
   // the page at the top, like the app.
   let fittedLayer = null;
+  let commentsFitted = false;
   function fullScreenLayerOf(field) {
     const full = document.documentElement.clientHeight;
     for (let el = field.parentElement; el && el !== document.body; el = el.parentElement) {
@@ -701,6 +707,13 @@
   function fitScreenToKeyboard() {
     const field = document.activeElement;
     if (!(field instanceof Element) || !field.matches(TEXT_INPUT) || !keyboardOpen()) return;
+    // Comments: the list and box fill what's left above the keyboard, and the
+    // title stays where it is.
+    if (field.closest('[data-ff-comments-page]')) {
+      commentsFitted = true;
+      document.documentElement.style.setProperty('--ff-comments-screen', `${Math.round(window.visualViewport.height)}px`);
+      return window.scrollTo(0, 0);
+    }
     const layer = fullScreenLayerOf(field);
     if (!layer) return keepBoxAboveKeyboard(); // e.g. a comment box in the page
     if (fittedLayer && fittedLayer !== layer) unfitScreen();
@@ -724,6 +737,10 @@
 
   function unfitScreen() {
     unliftBox();
+    if (commentsFitted) {
+      commentsFitted = false;
+      document.documentElement.style.removeProperty('--ff-comments-screen');
+    }
     if (!fittedLayer) return;
     for (const prop of ['height', 'min-height', 'max-height']) fittedLayer.style.removeProperty(prop);
     fittedLayer = null;
@@ -1742,6 +1759,10 @@
     });
   }
 
+  async function copyLink(link) {
+    try { await navigator.clipboard.writeText(link); toast('Link copied'); } catch (_) { toast("Couldn't copy the link"); }
+  }
+
   function toast(text) {
     let t = document.getElementById('ff-toast');
     if (!t) {
@@ -1829,16 +1850,16 @@
     for (const el of [avatar, name]) {
       el.addEventListener('click', (e) => { e.preventDefault(); navigate(`/${m.user.username}/`, { replace: false }); });
     }
+    const menu = () => [
+      ['View Post', 'rectangle.portrait', () => openPost(m.code)],
+      ['View Profile', 'person.crop.circle', () => navigate(`/${m.user.username}/`, { replace: false })],
+      [m.has_viewer_saved ? 'Remove from Saved' : 'Save', m.has_viewer_saved ? 'bookmark.slash' : 'bookmark', () => card.querySelector('.ff-save').click()],
+      ['Copy Link', 'link', () => copyLink(`https://www.instagram.com/p/${m.code}/`)],
+      ['Share…', 'square.and.arrow.up', () => card.querySelector('.ff-share').click()],
+    ];
+    card.__pressMenu = menu;
     more.addEventListener('click', () => {
-      const shown = nativeMenu(more, [
-        ['View Post', () => openPost(m.code)],
-        ['View Profile', () => navigate(`/${m.user.username}/`, { replace: false })],
-        [m.has_viewer_saved ? 'Remove from Saved' : 'Save', () => card.querySelector('.ff-save').click()],
-        ['Copy Link', async () => {
-          try { await navigator.clipboard.writeText(`https://www.instagram.com/p/${m.code}/`); toast('Link copied'); } catch (_) { toast("Couldn't copy the link"); }
-        }],
-        ['Share…', () => card.querySelector('.ff-share').click()],
-      ]);
+      const shown = nativeMenu(more, menu().map(([title, , action]) => [title, action]));
       if (!shown) openPost(m.code);
     });
 
@@ -2671,8 +2692,8 @@
   let restoreSeq = 0;
   function restoreProfileScroll() {
     const path = location.pathname;
-    const y = profileOf(path) && scrollByEntry.get(history.state && history.state.key);
-    if (!y) return;
+    const y = profileOf(path) ? scrollByEntry.get(history.state && history.state.key) : null;
+    if (typeof y !== 'number') return; // (the top counts too: the last screen's scroll carries over)
     const until = Date.now() + 6000;
     let stop = false;
     restoringScroll = true;
@@ -2713,6 +2734,42 @@
     }, i * 300));
   }
 
+  // The comments screen: the bar would sit on the box you write in.
+  function markComments() {
+    const root = document.documentElement;
+    const form = /\/comments\/$/.test(location.pathname) && document.querySelector('main form textarea');
+    if (!form) {
+      if (root.hasAttribute('data-ff-comments')) {
+        root.removeAttribute('data-ff-comments');
+        root.style.removeProperty('--ff-comments-screen');
+        for (const name of ['data-ff-no-bar', 'data-ff-comments-page', 'data-ff-no-gap']) for (const el of document.querySelectorAll(`[${name}]`)) el.removeAttribute(name);
+      }
+      return false;
+    }
+    if (!root.hasAttribute('data-ff-comments') || !document.querySelector('[data-ff-comments-page]')) {
+      const tabs = pageTabs();
+      const main = form.closest('main');
+      const top = main.getBoundingClientRect().top;
+      // The column that fills the screen down to where the bar was.
+      const column = [];
+      for (let el = form; el !== main; el = el.parentElement) {
+        const q = el.getBoundingClientRect();
+        if (Math.abs(q.top - top) < 2 && q.height > innerHeight * 0.6) column.push(el);
+      }
+      if (!tabs || !column.length) return false; // not as expected: leave it all alone
+      tabs.bar.setAttribute('data-ff-no-bar', '');
+      for (const el of column) el.setAttribute('data-ff-comments-page', '');
+      // Instagram leaves room below the page for its bar; the keyboard would
+      // push that up along with the box.
+      for (let el = main.parentElement; el && el !== document.body; el = el.parentElement) {
+        const gap = parseFloat(getComputedStyle(el).marginBottom);
+        if (gap > 0 && gap < 100) el.setAttribute('data-ff-no-gap', '');
+      }
+      root.setAttribute('data-ff-comments', '');
+    }
+    return true;
+  }
+
   let lastTabs = [];
   let lastLinks = {};
   let hadTabs = false;
@@ -2727,7 +2784,8 @@
     const zooming = !!document.getElementById('ff-zoom');
     const inStory = location.pathname.startsWith('/stories/');
 
-    const found = inStory ? null : pageTabs();
+    const inComments = markComments();
+    const found = inStory || inComments ? null : pageTabs();
     if (found) {
       const here = location.pathname;
       const profile = new URL(found.links.profile.href).pathname;
@@ -2746,7 +2804,7 @@
     markInboxList(inbox);
     // While you type, the page's bar is taken away but the screen still has one.
     const inChat = location.pathname.startsWith('/direct/') && !INBOX.test(location.pathname);
-    const tabs = found || inbox || (typing && hadTabs && !inStory && !inChat) ? lastTabs : [];
+    const tabs = found || inbox || (typing && hadTabs && !inStory && !inChat && !inComments) ? lastTabs : [];
     hadTabs = tabs.length > 0;
 
     let feedSwitch = null;
@@ -2844,7 +2902,7 @@
   }
   function pageSearchBox() {
     if (INBOX.test(location.pathname)) return inboxSearchBox();
-    if (!SEARCH_ONLY.test(location.pathname)) return null;
+    if (!SEARCH_ONLY.test(location.pathname)) return scrollingSearchBox();
     const input = document.querySelector('input[type="search"]');
     const box = input && (input.closest('label') || input);
     const r = box && box.getBoundingClientRect();
@@ -2877,6 +2935,32 @@
     return { list, tabs, r };
   }
 
+  // The name of the screen, in the bar fixed at the top. (Not where it's a
+  // button, as on your own profile and in Messages.)
+  function pageTitle() {
+    if (onFollowingFeed() || /^\/(stories|direct)\//.test(location.pathname)) return null;
+    for (const header of document.querySelectorAll('header')) {
+      const r = header.getBoundingClientRect();
+      if (getComputedStyle(header).position !== 'fixed' || r.top !== 0 || r.width < innerWidth - 2 || r.height < 30 || r.height > 60) continue;
+      const el = [...header.querySelectorAll('h1, h2')].find((h) => h.getBoundingClientRect().width > 0 && h.innerText.trim());
+      if (!el || el.closest('button, a, [role="button"]') || el.querySelector('button, a, [role="button"], input') || !uncovered(el)) return null;
+      return { header, el, text: el.innerText.trim(), height: r.height };
+    }
+    return null;
+  }
+  // Search boxes that scroll with the page: in Settings and lists of people.
+  function scrollingSearchBox() {
+    const p = location.pathname;
+    const input = /^\/[\w.]+\/(followers|following)\/$/.test(p) ? document.querySelector('main input[aria-label="Search input"]')
+      : /^\/accounts\/settings\/$/.test(p) ? document.querySelector('main input[name="SearchBar"]') : null;
+    if (!input) return null;
+    let box = input;
+    while (box.parentElement && box.parentElement.getBoundingClientRect().height < 50 && box.parentElement.tagName !== 'MAIN') box = box.parentElement;
+    const r = box.getBoundingClientRect();
+    if (!r.width || (r.top > 50 && !uncovered(input))) return null;
+    return { input, box, cancel: null, r, scrolls: true };
+  }
+
   let lastNativeHeader = '';
   function reportNativeHeader() {
     if (!window.webkit?.messageHandlers?.ffNativeHeader || !document.body) return;
@@ -2885,20 +2969,26 @@
     const search = zooming ? null : pageSearchBox();
     const inboxTabs = zooming ? null : pageInboxTabs();
 
+    const title = zooming ? null : pageTitle();
+    for (const old of document.querySelectorAll('[data-ff-clear]')) if (!title || old !== title.header) old.removeAttribute('data-ff-clear');
+    if (title && !title.header.hasAttribute('data-ff-clear')) title.header.setAttribute('data-ff-clear', '');
+
     const hidden = new Set(Object.values(headerButtons).map((b) => b.svg));
     if (inboxTabs) hidden.add(inboxTabs.list);
+    if (title) hidden.add(title.el);
     if (search) { hidden.add(search.box); if (search.cancel) hidden.add(search.cancel); }
     for (const old of document.querySelectorAll('[data-ff-native="header"]')) if (!hidden.has(old)) old.removeAttribute('data-ff-native');
     for (const el of hidden) if (!el.hasAttribute('data-ff-native')) el.setAttribute('data-ff-native', 'header');
 
     const state = JSON.stringify({
+      title: title && { text: title.text, height: Math.round(title.height), color: pageColor() },
       buttons: Object.entries(headerButtons).map(([id, { button, svg, r }]) => ({
         id, label: svg.getAttribute('aria-label'), dot: hasDot(button),
         x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
       })),
       search: search && {
-        y: search.r.top, height: search.r.height, text: search.input.value,
-        active: !!search.cancel,
+        y: Math.round(search.r.top + (search.scrolls ? scrollY : 0)), height: search.r.height, text: search.input.value,
+        scrolls: !!search.scrolls, active: !!search.cancel || (!!search.scrolls && !!search.input.value),
       },
       tabs: inboxTabs && {
         y: inboxTabs.r.top, height: inboxTabs.r.height, titles: inboxTabs.tabs.map((t) => t.textContent.trim()),
@@ -2949,18 +3039,80 @@
     const m = /rgba?\((\d+), (\d+), (\d+)/.exec(getComputedStyle(e).color);
     return !!m && +m[1] > 180 && +m[2] < 110 && +m[3] < 130;
   });
+  // Something of Instagram's that Apple's can stand in for: { el, choices,
+  // title, message, alert, close }, or null.
+  function menuOf(dialog) {
+    const items = menuItems(dialog);
+    if (!items) return null;
+    const cancel = items.find((el) => menuTitle(el) === 'Cancel');
+    return {
+      el: dialog, close: () => (cancel && cancel.isConnected ? cancel.click() : pressEscape(dialog)),
+      choices: items.filter((el) => el !== cancel).map((el) => ({ el, title: menuTitle(el), danger: isRed(el) })),
+    };
+  }
+  function pressEscape(el) {
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+  }
+  // A question with a couple of buttons ("Remove follower?").
+  function alertOf(dialog) {
+    if (!dialog.getBoundingClientRect().height || dialog.querySelector('input, textarea, video, [contenteditable], [role="dialog"]')) return null;
+    const heading = dialog.querySelector('h1, h2, h3, [role="heading"]');
+    const text = dialog.innerText;
+    const buttons = [...dialog.querySelectorAll('button, [role="button"]')];
+    if (!heading || text.length > 400 || buttons.length < 2 || buttons.length > 3 || dialog.querySelectorAll('img').length > 1) return null;
+    if (buttons.some((b) => !menuTitle(b) || /\n/.test(menuTitle(b)) || menuTitle(b).length > 30 || b.contains(heading))) return null;
+    if ([...dialog.querySelectorAll('a[href]')].some((a) => a.innerText.trim())) return null;
+    const backsOut = (b) => /^(cancel|not now|keep|go back|no\b)/i.test(menuTitle(b));
+    // One way out, so it's clear which button that is.
+    if (buttons.filter(backsOut).length !== 1) return null;
+    const title = heading.innerText.trim();
+    const message = text.split('\n').map((l) => l.trim()).filter((l) => l && l !== title && !buttons.some((b) => menuTitle(b) === l)).join('\n');
+    return {
+      el: dialog, alert: true, title, message: message || null, close: () => buttons.find(backsOut).click(),
+      choices: buttons.map((el) => ({
+        el, title: menuTitle(el), cancel: backsOut(el),
+        danger: !backsOut(el) && (isRed(el) || /^(remove|delete|discard|unfollow|block|log out|leave)/i.test(menuTitle(el))),
+      })),
+    };
+  }
+  // The list of your accounts, from your name at the top of your profile.
+  function switcherOf() {
+    const heading = [...document.querySelectorAll('[role="presentation"] h1')].find((h) => h.textContent.trim() === 'Switch accounts');
+    const sheet = heading && heading.closest('[role="presentation"]');
+    if (!sheet) return null;
+    const choices = [];
+    for (const img of sheet.querySelectorAll('img')) {
+      const name = /^([\w.]+)'s profile picture$/.exec(img.alt || '');
+      if (!name) return null;
+      let row = img;
+      while (row.parentElement && row.parentElement.querySelectorAll('img').length === 1 && !row.parentElement.contains(heading)) row = row.parentElement;
+      const here = !!sheet.querySelector('input[type="checkbox"]') && !!row.querySelector('input[aria-checked="true"], input[checked]');
+      const button = row.matches('button, [role="button"]') ? row : row.querySelector('button, [role="button"]') || img.closest('button, [role="button"]');
+      if (!here && !button) return null; // can't tell how to switch to it
+      choices.push({ el: here ? row : button, title: here ? `✓ ${name[1]}` : name[1], disabled: here });
+    }
+    for (const el of sheet.querySelectorAll('[role="button"], button')) {
+      if (choices.some((c) => c.el === el || c.el.contains(el) || el.contains(c.el)) || !menuTitle(el)) continue;
+      choices.push({ el, title: menuTitle(el) });
+    }
+    return choices.length < 2 ? null : {
+      el: sheet, title: 'Switch accounts', choices,
+      close: () => { for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) sheet.dispatchEvent(new MouseEvent(t, { bubbles: true, clientX: innerWidth / 2, clientY: 100 })); },
+    };
+  }
   function checkPageMenu() {
-    let dialog = null;
-    let items = null;
+    let found = null;
     // Chats keep their own menus.
     if (window.webkit?.messageHandlers?.ffMenu && !location.pathname.startsWith('/direct/')) {
-      for (const d of document.querySelectorAll('[role="dialog"]')) if ((items = menuItems(d))) { dialog = d; break; }
+      for (const d of document.querySelectorAll('[role="dialog"]')) if ((found = menuOf(d) || alertOf(d))) break;
+      found = found || switcherOf();
     }
-    if (!dialog) {
+    if (!found) {
       if (pageMenu) { pageMenu = null; markNative('menu', null); }
       return;
     }
-    const key = items.map(menuTitle).join('\n');
+    const { el: dialog, choices, close } = found;
+    const key = [found.title || '', ...choices.map((c) => c.title)].join('\n');
     if (pageMenu && pageMenu.dialog === dialog && pageMenu.key === key) return;
     const menu = pageMenu = { dialog, key };
     markNative('menu', dialog);
@@ -2968,42 +3120,105 @@
 
     // If it's still there a while after a choice, let it be seen.
     const showIfStuck = () => setTimeout(() => { if (pageMenu === menu) markNative('menu', null); }, 1200);
-    const cancel = items.find((el) => menuTitle(el) === 'Cancel');
-    const choices = items.filter((el) => el !== cancel).map((el) => ({ el, title: menuTitle(el), danger: isRed(el) }));
-    menuActions = choices.map(({ el, title }) => () => {
-      const post = title === 'Copy link' && items.find((i) => /^\/[\w./]*(p|reel)\/[\w-]+/.test(i.getAttribute('href') || ''));
-      if (post) return copyLink(new URL(post.getAttribute('href'), location.origin).href);
+    const leave = () => { close(); showIfStuck(); };
+    const texts = choices.map((c) => c.el.innerText);
+    menuActions = choices.map(({ el, title, disabled }, i) => () => {
+      if (disabled) return leave();
+      const post = title === 'Copy link' && choices.find((c) => /^\/[\w./]*(p|reel)\/[\w-]+/.test(c.el.getAttribute('href') || ''));
+      if (post) { // Instagram's own can't reach the clipboard from here
+        copyLink(new URL(post.el.getAttribute('href'), location.origin).href);
+        return leave();
+      }
       const go = () => {
-        if (el.isConnected && menuTitle(el) === title) el.click();
+        if (el.isConnected && el.innerText === texts[i]) el.click();
         showIfStuck();
       };
-      if (title !== 'Unfollow') return go();
+      if (title !== 'Unfollow' || found.alert) return go();
       // One stray tap shouldn't unfollow. (After the menu has gone away: the
       // app shows one at a time.)
-      setTimeout(() => { if (confirm('Unfollow this account?')) go(); else close(); }, 700);
+      setTimeout(() => { if (confirm('Unfollow this account?')) go(); else leave(); }, 700);
     });
-    // Instagram's own Copy link can't reach the clipboard from here.
-    const copyLink = async (link) => {
-      try { await navigator.clipboard.writeText(link); toast('Link copied'); } catch (_) { toast("Couldn't copy the link"); }
-      close();
-    };
-    const close = () => {
-      if (cancel && cancel.isConnected) cancel.click();
-      else dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
-      showIfStuck();
-    };
     menuCancelled = (shown) => {
       if (pageMenu !== menu) return;
       if (!shown) return markNative('menu', null);
-      close();
+      leave();
     };
     const r = dialog.getBoundingClientRect();
     const tapped = Date.now() - tapPoint.at < 5000;
     native('ffMenu', JSON.stringify({
-      items: choices.map(({ title, danger }, i) => ({ id: String(i), title, danger })),
+      items: choices.map(({ title, danger, cancel, disabled }, i) => ({ id: String(i), title, danger, cancel, disabled })),
+      title: found.title, message: found.message, alert: found.alert,
       x: tapped ? tapPoint.x : r.left + r.width / 2, y: tapped ? tapPoint.y : r.top,
     }));
   }
+
+  // ---- 15. Long press on a post -----------------------------------------------
+  // Apple's preview and menu (NativePress.swift). The app has to know what
+  // you're pressing before the press is a long one, so say so on every touch.
+  let pressItems = [];
+  let pressReported = false;
+  let pressHoldsClick = 0; // ignore taps until then
+  const postCode = (href) => (/\/(?:p|reel)\/([\w-]+)/.exec(href || '') || [])[1];
+  function pressTarget(target, x, y) {
+    if (/^\/(direct|stories)\//.test(location.pathname) || document.getElementById('ff-zoom') || dialogOpen()) return null;
+    const share = (code) => [
+      ['Copy Link', 'link', () => copyLink(`https://www.instagram.com/p/${code}/`)],
+      ['Share…', 'square.and.arrow.up', async () => { try { await navigator.share({ url: `https://www.instagram.com/p/${code}/` }); } catch (_) {} }],
+    ];
+    const tile = target.closest('main a[href]');
+    if (tile && postCode(tile.getAttribute('href')) && !tile.closest('article') && tile.querySelector('img')) {
+      const r = tile.getBoundingClientRect();
+      if (r.width < 90 || r.height < 90) return null;
+      return { r, radius: 6, items: [['View Post', 'rectangle.portrait', () => tile.click()], ...share(postCode(tile.getAttribute('href')))] };
+    }
+    const article = target.closest('article');
+    if (!article || target.closest('textarea, input, button:not(:has(img)):not(:has(video))')) return null;
+    const media = [...article.querySelectorAll('img, video')].find((m) => {
+      const r = m.getBoundingClientRect();
+      return r.width > innerWidth * 0.5 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+    });
+    if (!media) return null;
+    const m = media.getBoundingClientRect();
+    const r = { left: Math.max(0, m.left), top: m.top, height: m.height };
+    r.width = Math.min(innerWidth, m.right) - r.left;
+    if (article.__pressMenu) return { r, radius: 12, items: article.__pressMenu() };
+    const link = [...article.querySelectorAll('a[href]')].find((a) => postCode(a.getAttribute('href')));
+    const code = postCode(location.pathname) || postCode(link && link.getAttribute('href'));
+    if (!code) return null;
+    const saveIcon = [...article.querySelectorAll('svg[aria-label="Save"], svg[aria-label="Remove"]')].pop();
+    const save = saveIcon && saveIcon.closest('button, [role="button"]');
+    const saved = save && saveIcon.getAttribute('aria-label') === 'Remove';
+    return { r, radius: 12, items: [
+      ...(postCode(location.pathname) ? [] : [['View Post', 'rectangle.portrait', () => openPost(code)]]),
+      ...(save ? [[saved ? 'Remove from Saved' : 'Save', saved ? 'bookmark.slash' : 'bookmark', () => save.click()]] : []),
+      ...share(code),
+    ] };
+  }
+  addEventListener('touchstart', (e) => {
+    if (!window.webkit?.messageHandlers?.ffPress) return;
+    const t = e.touches[0];
+    const found = e.touches.length === 1 && e.target instanceof Element ? pressTarget(e.target, t.clientX, t.clientY) : null;
+    if (!found && !pressReported) return;
+    pressReported = !!found;
+    if (!found) return native('ffPress', '');
+    pressItems = found.items;
+    const { left, top, width, height } = found.r;
+    native('ffPress', JSON.stringify({
+      x: left, y: top, width, height, radius: found.radius, items: pressItems.map(([title, symbol]) => ({ title, symbol })),
+    }));
+  }, { capture: true, passive: true });
+  window.__ffPressBegan = () => { pressHoldsClick = Infinity; };
+  window.__ffPressEnded = () => { pressHoldsClick = Date.now() + 350; };
+  window.__ffPressPick = (index) => {
+    pressHoldsClick = 0;
+    pressItems[index]?.[2]();
+  };
+  addEventListener('touchstart', () => { pressHoldsClick = 0; }, { capture: true, passive: true });
+  addEventListener('click', (e) => {
+    if (!e.isTrusted || Date.now() > pressHoldsClick) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
 
   // Picked from Apple's + menu: pick the same in Instagram's, once the app has
   // opened that. Must click right away, not after waiting: the photo picker
@@ -3063,8 +3278,12 @@
       input.dispatchEvent(new Event('input', { bubbles: true }));
     } else if (action === 'cancel') {
       appleTyping = false;
-      input.blur();
-      search.cancel?.click();
+      if (search.cancel) { input.blur(); search.cancel.click(); }
+      else {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.blur();
+      }
     }
     nativeBarsSoon();
   };

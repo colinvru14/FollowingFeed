@@ -13,7 +13,9 @@ struct NativeHeaderState: Decodable, Equatable {
         let dot: Bool
     }
     struct Search: Decodable, Equatable {
+        /// On screen, or on the page if it scrolls along with it.
         let y, height: CGFloat
+        let scrolls: Bool
         let text: String
         /// Showing recent searches or results, so there's something to cancel.
         let active: Bool
@@ -24,6 +26,14 @@ struct NativeHeaderState: Decodable, Equatable {
         let titles: [String]
         let selected: Int
     }
+    /// The screen's name, in the bar at the top.
+    struct Title: Decodable, Equatable {
+        let text: String
+        let height: CGFloat
+        /// The page's colour there.
+        let color: [CGFloat]
+    }
+    let title: Title?
     let buttons: [Button]
     let search: Search?
     let tabs: Tabs?
@@ -33,6 +43,9 @@ final class NativeHeader: NSObject, UISearchBarDelegate {
     private let webView: WKWebView
     private let searchBar = UISearchBar()
     private let inboxTabs = UISegmentedControl()
+    private let titleBar = UINavigationBar()
+    private let titleEdge = ScrollEdge()
+    private var scrollObservation: NSKeyValueObservation?
     private var buttons: [String: UIButton] = [:]
 
     private static let symbols = [
@@ -43,6 +56,20 @@ final class NativeHeader: NSObject, UISearchBarDelegate {
     init(webView: WKWebView) {
         self.webView = webView
         super.init()
+        titleEdge.isHidden = true
+        webView.addSubview(titleEdge)
+        let clear = UINavigationBarAppearance()
+        clear.configureWithTransparentBackground()
+        titleBar.standardAppearance = clear
+        titleBar.scrollEdgeAppearance = clear
+        titleBar.items = [UINavigationItem()]
+        titleBar.isUserInteractionEnabled = false
+        titleBar.isHidden = true
+        webView.addSubview(titleBar)
+        // Nothing to blur until the page has gone under the bar.
+        scrollObservation = webView.scrollView.observe(\.contentOffset) { [weak self] scroll, _ in
+            self?.titleEdge.alpha = min(1, max(0, scroll.contentOffset.y / 16))
+        }
         searchBar.delegate = self
         searchBar.searchBarStyle = .minimal
         searchBar.placeholder = "Search"
@@ -58,9 +85,24 @@ final class NativeHeader: NSObject, UISearchBarDelegate {
     }
 
     func update(_ state: NativeHeaderState) {
+        updateTitle(state.title)
         updateButtons(state.buttons)
         updateSearch(state.search)
         updateInboxTabs(state.tabs)
+    }
+
+    // MARK: - Title
+
+    private func updateTitle(_ state: NativeHeaderState.Title?) {
+        titleBar.isHidden = state == nil
+        titleEdge.isHidden = state == nil
+        guard let state else { return }
+        if titleBar.topItem?.title != state.text { titleBar.topItem?.title = state.text }
+        titleBar.frame = CGRect(x: 0, y: 0, width: webView.bounds.width, height: state.height)
+        titleEdge.frame = CGRect(x: 0, y: 0, width: webView.bounds.width, height: state.height + 12)
+        if state.color.count == 3 {
+            titleEdge.color = UIColor(red: state.color[0] / 255, green: state.color[1] / 255, blue: state.color[2] / 255, alpha: 1)
+        }
     }
 
     // MARK: - Buttons
@@ -157,6 +199,9 @@ final class NativeHeader: NSObject, UISearchBarDelegate {
         // Scrolling the results puts the keyboard away, as in other apps.
         webView.scrollView.keyboardDismissMode = .onDrag
         let height: CGFloat = 56
+        // Under the title and buttons when it scrolls with the page.
+        let home: UIView = state.scrolls ? webView.scrollView : webView
+        if searchBar.superview !== home { home.addSubview(searchBar) }
         searchBar.frame = CGRect(x: 8, y: state.y + (state.height - height) / 2, width: webView.bounds.width - 16, height: height)
         // While you type, the box is ahead of the page: don't overwrite it.
         if !searchBar.isFirstResponder {
@@ -198,5 +243,45 @@ final class NativeHeader: NSObject, UISearchBarDelegate {
         searchBar.resignFirstResponder()
         showCancel(false)
         tellPage("cancel")
+    }
+}
+
+/// What's scrolled under the title bar blurs and fades into the page's colour
+/// towards the top, like the scroll edges in Apple's apps.
+private final class ScrollEdge: UIView {
+    private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
+    private let blurMask = CAGradientLayer()
+    private let tint = CAGradientLayer()
+    var color: UIColor = .systemBackground {
+        didSet { if color != oldValue { setTint() } }
+    }
+
+    init() {
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        alpha = 0
+        blurMask.colors = [UIColor.black.cgColor, UIColor.black.cgColor, UIColor.clear.cgColor]
+        blurMask.locations = [0, 0.7, 1]
+        blur.layer.mask = blurMask
+        addSubview(blur)
+        layer.addSublayer(tint)
+        tint.locations = [0, 0.6, 1]
+        setTint()
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    private func setTint() {
+        tint.colors = [color.cgColor, color.withAlphaComponent(0.6).cgColor, color.withAlphaComponent(0).cgColor]
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        blur.frame = bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        blurMask.frame = bounds
+        tint.frame = bounds
+        CATransaction.commit()
     }
 }

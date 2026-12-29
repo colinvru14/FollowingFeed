@@ -9,26 +9,42 @@ struct NativeMenu: Decodable {
         let title: String
         /// Report, Delete…: shown in red.
         let danger: Bool?
+        /// In an alert: the choice that backs out.
+        let cancel: Bool?
+        /// Shown, but can't be picked (the account you're on).
+        let disabled: Bool?
     }
     let items: [Item]
+    let title, message: String?
+    /// An alert in the middle, instead of a menu at the button.
+    let alert: Bool?
     /// The point on the page's visible part that the menu belongs to.
     let x, y: CGFloat
 }
 
 enum NativeMenus {
     /// Shows a menu at a button on the page; inject.js gets the choice.
-    static func show(_ menu: NativeMenu, over webView: WKWebView) {
+    static func show(_ menu: NativeMenu, over webView: WKWebView, triesLeft: Int = 4) {
         func cancelled(shown: Bool) {
             webView.callAsyncJavaScript("window.__ffMenuCancel(shown)", arguments: ["shown": shown], in: nil, in: .page)
         }
-        guard let presenter = presenter(for: webView) else { return cancelled(shown: false) }
-        let sheet = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
-        for item in menu.items {
-            sheet.addAction(UIAlertAction(title: item.title, style: item.danger == true ? .destructive : .default) { _ in
-                webView.callAsyncJavaScript("window.__ffMenuPick(id)", arguments: ["id": item.id], in: nil, in: .page)
-            })
+        guard let presenter = presenter(for: webView) else {
+            // Often the last menu is still on its way out.
+            guard triesLeft > 0 else { return cancelled(shown: false) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { show(menu, over: webView, triesLeft: triesLeft - 1) }
+            return
         }
-        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in cancelled(shown: true) })
+        let isAlert = menu.alert == true
+        let sheet = UIAlertController(title: menu.title, message: menu.message, preferredStyle: isAlert ? .alert : .actionSheet)
+        for item in menu.items {
+            let style: UIAlertAction.Style = item.cancel == true ? .cancel : item.danger == true ? .destructive : .default
+            let action = UIAlertAction(title: item.title, style: style) { _ in
+                webView.callAsyncJavaScript("window.__ffMenuPick(id)", arguments: ["id": item.id], in: nil, in: .page)
+            }
+            action.isEnabled = item.disabled != true
+            sheet.addAction(action)
+        }
+        if !isAlert { sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in cancelled(shown: true) }) }
         sheet.popoverPresentationController?.sourceView = webView
         sheet.popoverPresentationController?.sourceRect = CGRect(x: menu.x - 1, y: menu.y - 1, width: 2, height: 2)
         presenter.present(sheet, animated: true)

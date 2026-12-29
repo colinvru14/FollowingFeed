@@ -15,6 +15,7 @@
 		6B908E764DE02E788F1664DA /* WKWebView+NoAccessoryBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = D169BC776F3C4C8729B09C5A /* WKWebView+NoAccessoryBar.swift */; };
 		92B28B311AD450DFABBF8ECF /* FeedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59C3B0D452984FC3544E335B /* FeedView.swift */; };
 		B3E1B90183D72D19516239D1 /* NativeHeader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B05D5A6702FC12B089B3860A /* NativeHeader.swift */; };
+		BA5BE2CBE66FDA7457690E41 /* NativePress.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABB2D1BAF5FD90CB2810DB0F /* NativePress.swift */; };
 		BDFFBCD7B95F48CDF9F59A69 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 66EF3E8CAF13BAB66C3F9DBE /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -26,6 +27,7 @@
 		5CA163B8CBE8C856C7ECAA92 /* inject.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = inject.js; sourceTree = "<group>"; };
 		66EF3E8CAF13BAB66C3F9DBE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		96507835485C38D3065F1A84 /* NativeMenus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenus.swift; sourceTree = "<group>"; };
+		ABB2D1BAF5FD90CB2810DB0F /* NativePress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePress.swift; sourceTree = "<group>"; };
 		B05D5A6702FC12B089B3860A /* NativeHeader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeHeader.swift; sourceTree = "<group>"; };
 		BD4B7A510C6C34E203251B3C /* FollowingFeedApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FollowingFeedApp.swift; sourceTree = "<group>"; };
 		D169BC776F3C4C8729B09C5A /* WKWebView+NoAccessoryBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WKWebView+NoAccessoryBar.swift"; sourceTree = "<group>"; };
@@ -61,6 +63,7 @@
 				15CF0F514279126683FAD085 /* NativeBars.swift */,
 				B05D5A6702FC12B089B3860A /* NativeHeader.swift */,
 				96507835485C38D3065F1A84 /* NativeMenus.swift */,
+				ABB2D1BAF5FD90CB2810DB0F /* NativePress.swift */,
 				448FE29EF5A3AFA23F61C272 /* ScreenTransitions.swift */,
 				D169BC776F3C4C8729B09C5A /* WKWebView+NoAccessoryBar.swift */,
 			);
@@ -151,6 +154,7 @@
 				0353E2248781699BAABD7AA4 /* NativeBars.swift in Sources */,
 				B3E1B90183D72D19516239D1 /* NativeHeader.swift in Sources */,
 				1AAF35572DB6F40E2048FFDF /* NativeMenus.swift in Sources */,
+				BA5BE2CBE66FDA7457690E41 /* NativePress.swift in Sources */,
 				5685CECE4C472FD0C44718B4 /* ScreenTransitions.swift in Sources */,
 				6B908E764DE02E788F1664DA /* WKWebView+NoAccessoryBar.swift in Sources */,
 			);

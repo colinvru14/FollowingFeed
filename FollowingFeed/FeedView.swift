@@ -28,7 +28,7 @@ struct FeedView: UIViewRepresentable {
                 WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)
             )
         }
-        for name in ["ffBars", "ffNav", "ffHaptic", "ffLoaded", "ffNativeBars", "ffNativeHeader", "ffMenu"] {
+        for name in ["ffBars", "ffNav", "ffHaptic", "ffLoaded", "ffNativeBars", "ffNativeHeader", "ffMenu", "ffPress"] {
             config.userContentController.add(context.coordinator, name: name)
         }
 
@@ -55,6 +55,7 @@ struct FeedView: UIViewRepresentable {
         context.coordinator.container = container
         context.coordinator.nativeBars = NativeBars(container: container)
         context.coordinator.nativeHeader = NativeHeader(webView: webView)
+        context.coordinator.nativePress = NativePress(webView: webView)
         let cover = LoadingCover(container: container)
         context.coordinator.loadingCover = cover
         cover.show()
@@ -94,6 +95,7 @@ struct FeedView: UIViewRepresentable {
         weak var container: FeedContainerView?
         var nativeBars: NativeBars?
         var nativeHeader: NativeHeader?
+        var nativePress: NativePress?
         let onBarColors: (UIColor?, UIColor?) -> Void
 
         init(onBarColors: @escaping (UIColor?, UIColor?) -> Void) {
@@ -110,6 +112,10 @@ struct FeedView: UIViewRepresentable {
                 if let json = message.body as? String, let webView,
                    let menu = try? JSONDecoder().decode(NativeMenu.self, from: Data(json.utf8)) {
                     NativeMenus.show(menu, over: webView)
+                }
+            case "ffPress":
+                nativePress?.target = (message.body as? String).flatMap {
+                    try? JSONDecoder().decode(NativePressTarget.self, from: Data($0.utf8))
                 }
             case "ffNativeHeader":
                 if let json = message.body as? String,
