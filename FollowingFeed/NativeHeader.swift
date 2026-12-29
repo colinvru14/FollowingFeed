@@ -116,7 +116,7 @@ final class NativeHeader: NSObject, UISearchBarDelegate {
         webView.callAsyncJavaScript("window.__ffHeaderTap('create')", arguments: [:], in: nil, in: .page)
         func pick(_ triesLeft: Int) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                self?.webView.callAsyncJavaScript("return window.__ffCreate(name)", arguments: ["name": name], in: nil, in: .page) { result in
+                self?.webView.callAsyncJavaScript("return window.__ffCreate(name, last)", arguments: ["name": name, "last": triesLeft == 0], in: nil, in: .page) { result in
                     if case .success(let done) = result, done as? Bool == true { return }
                     if triesLeft > 0 { pick(triesLeft - 1) }
                 }

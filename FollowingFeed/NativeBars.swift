@@ -13,19 +13,28 @@ struct NativeBarState: Decodable {
         let badge: String?
         let image: String?
     }
-    struct Switch: Decodable, Equatable {
+    /// A row of choices that scrolls with the page.
+    struct Segments: Decodable, Equatable {
+        struct Item: Decodable, Equatable {
+            let label: String
+            /// SF Symbol to show instead of the label.
+            let symbol: String?
+        }
         /// Position on the page (not the screen), in points.
         let x, y, width, height: CGFloat
-        /// Bottom of the page's fixed header, which the switch scrolls under.
+        /// Bottom of the page's fixed header, which the row scrolls under.
         let clipTop: CGFloat
-        let friends: Bool
+        let items: [Item]
+        let selected: Int
     }
     /// The page's tab bar, or empty if this screen has none.
     let tabs: [Tab]
     let selected: Int?
     /// False while something covers the bar (a sheet, the keyboard…).
     let tabsVisible: Bool
-    let feedSwitch: Switch?
+    let feedSwitch: Segments?
+    /// Posts / Saved / Tagged… on a profile.
+    let profileTabs: Segments?
 }
 
 final class NativeBars: NSObject, UITabBarDelegate {
@@ -35,33 +44,31 @@ final class NativeBars: NSObject, UITabBarDelegate {
     private var tabs: [NativeBarState.Tab] = []
     private var photos: [String: UIImage] = [:]
 
-    private let switchClip = UIView()
-    private let feedSwitch = UISegmentedControl(items: ["Following", "Friends"])
-    private var switchState: NativeBarState.Switch?
-    private var scrollObservation: NSKeyValueObservation?
+    private let feedSwitch: PageSegments
+    private let profileTabs: PageSegments
 
     init(container: FeedContainerView) {
         self.container = container
-        webView = container.webView
+        let webView = container.webView
+        self.webView = webView
+        feedSwitch = PageSegments(webView: webView) { index in
+            webView.callAsyncJavaScript("window.__ffShowFeed(tab)", arguments: ["tab": index == 1 ? "friends" : "following"], in: nil, in: .page)
+        }
+        profileTabs = PageSegments(webView: webView) { index in
+            webView.callAsyncJavaScript("window.__ffProfileTab(index)", arguments: ["index": index], in: nil, in: .page)
+        }
         super.init()
 
         tabBar.delegate = self
         tabBar.tintColor = .label
         tabBar.isHidden = true
         container.tabBar = tabBar
-
-        // Inside the page's own scroll view, so it moves with the page.
-        switchClip.clipsToBounds = true
-        switchClip.isHidden = true
-        switchClip.addSubview(feedSwitch)
-        webView.scrollView.addSubview(switchClip)
-        feedSwitch.addTarget(self, action: #selector(switchChanged), for: .valueChanged)
-        scrollObservation = webView.scrollView.observe(\.contentOffset) { [weak self] _, _ in self?.placeSwitch() }
     }
 
     func update(_ state: NativeBarState) {
         updateTabs(state)
-        updateSwitch(state.feedSwitch)
+        feedSwitch.update(state.feedSwitch)
+        profileTabs.update(state.profileTabs)
     }
 
     // MARK: - Tab bar
@@ -145,34 +152,63 @@ final class NativeBars: NSObject, UITabBarDelegate {
         guard tabs.indices.contains(item.tag) else { return }
         webView.callAsyncJavaScript("window.__ffOpenTab(kind)", arguments: ["kind": tabs[item.tag].kind], in: nil, in: .page)
     }
+}
 
-    // MARK: - Following / Friends
+/// Apple's segmented control in place of a row of tabs on the page. It sits
+/// inside the page's own scroll view, so it moves with the page.
+final class PageSegments: NSObject {
+    private let webView: WKWebView
+    private let onPick: (Int) -> Void
+    private let clip = UIView()
+    private let control = UISegmentedControl()
+    private var state: NativeBarState.Segments?
+    private var scrollObservation: NSKeyValueObservation?
 
-    private func updateSwitch(_ state: NativeBarState.Switch?) {
-        switchState = state
-        switchClip.isHidden = state == nil
-        guard let state else { return }
-        let index = state.friends ? 1 : 0
-        if feedSwitch.selectedSegmentIndex != index { feedSwitch.selectedSegmentIndex = index }
-        placeSwitch()
+    init(webView: WKWebView, onPick: @escaping (Int) -> Void) {
+        self.webView = webView
+        self.onPick = onPick
+        super.init()
+        clip.clipsToBounds = true
+        clip.isHidden = true
+        clip.addSubview(control)
+        webView.scrollView.addSubview(clip)
+        control.addTarget(self, action: #selector(changed), for: .valueChanged)
+        scrollObservation = webView.scrollView.observe(\.contentOffset) { [weak self] _, _ in self?.place() }
     }
 
-    /// The switch scrolls with the page, but has to go under its fixed header.
-    private func placeSwitch() {
-        guard let state = switchState else { return }
+    func update(_ new: NativeBarState.Segments?) {
+        let oldItems = state?.items
+        clip.isHidden = new == nil
+        guard let new else { return }
+        state = new
+        if new.items != oldItems {
+            control.removeAllSegments()
+            for (index, item) in new.items.enumerated() {
+                if let image = item.symbol.flatMap({ UIImage(systemName: $0) }) {
+                    image.accessibilityLabel = item.label
+                    control.insertSegment(with: image, at: index, animated: false)
+                } else {
+                    control.insertSegment(withTitle: item.label, at: index, animated: false)
+                }
+            }
+        }
+        if control.selectedSegmentIndex != new.selected { control.selectedSegmentIndex = new.selected }
+        place()
+    }
+
+    /// The row scrolls with the page, but has to go under its fixed header.
+    private func place() {
+        guard let state else { return }
         let top = webView.scrollView.contentOffset.y + state.clipTop
         let full = CGRect(x: state.x, y: state.y, width: state.width, height: state.height)
         // A little room around it, for the glass bulging out while you drag.
-        var clip = full.insetBy(dx: -10, dy: -10)
-        let hidden = min(max(0, top - clip.minY), clip.height)
-        clip.origin.y += hidden
-        clip.size.height -= hidden
-        switchClip.frame = clip
-        feedSwitch.frame = full.offsetBy(dx: -clip.minX, dy: -clip.minY)
+        var visible = full.insetBy(dx: -10, dy: -10)
+        let hidden = min(max(0, top - visible.minY), visible.height)
+        visible.origin.y += hidden
+        visible.size.height -= hidden
+        clip.frame = visible
+        control.frame = full.offsetBy(dx: -visible.minX, dy: -visible.minY)
     }
 
-    @objc private func switchChanged() {
-        let tab = feedSwitch.selectedSegmentIndex == 1 ? "friends" : "following"
-        webView.callAsyncJavaScript("window.__ffShowFeed(tab)", arguments: ["tab": tab], in: nil, in: .page)
-    }
+    @objc private func changed() { onPick(control.selectedSegmentIndex) }
 }

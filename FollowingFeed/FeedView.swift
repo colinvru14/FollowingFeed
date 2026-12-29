@@ -6,7 +6,7 @@ import WebKit
 struct FeedView: UIViewRepresentable {
     static let home = URL(string: "https://www.instagram.com/?variant=following")!
 
-    /// Hosts the web view may navigate to in-app. Anything else opens in Safari.
+    /// Hosts the web view may navigate to in-app. Anything else opens in a Safari sheet.
     static let allowedHostSuffixes = ["instagram.com", "facebook.com", "fbcdn.net", "cdninstagram.com", "meta.com"]
 
     /// Colours at the page's top and bottom edges, for the bars behind the
@@ -198,21 +198,21 @@ struct FeedView: UIViewRepresentable {
             }
 
             if !FeedView.isAllowed(url) {
-                UIApplication.shared.open(url)
+                NativeMenus.open(url, over: webView)
                 return decisionHandler(.cancel)
             }
 
             decisionHandler(.allow)
         }
 
-        // Links with target="_blank": keep Instagram in-app, send everything else to Safari.
+        // Links with target="_blank": keep Instagram in-app, everything else gets a Safari sheet.
         func webView(_ webView: WKWebView,
                      createWebViewWith configuration: WKWebViewConfiguration,
                      for action: WKNavigationAction,
                      windowFeatures: WKWindowFeatures) -> WKWebView? {
             if let url = action.request.url {
                 if FeedView.isAllowed(url) { webView.load(URLRequest(url: url)) }
-                else { UIApplication.shared.open(url) }
+                else { NativeMenus.open(url, over: webView) }
             }
             return nil
         }

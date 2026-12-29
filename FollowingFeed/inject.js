@@ -73,6 +73,8 @@
     /* Apple's versions of these are showing (section 13). Ours and Instagram's
        keep their place, so we can read from them, but aren't seen. */
     [data-ff-native] { opacity: 0 !important; }
+    html[data-ff-profile-hold] body { min-height: var(--ff-profile-hold) !important; }
+    [data-ff-native="menu"], [data-ff-native="menu"] * { pointer-events: none !important; }
     /* Room to scroll the last chats clear of the tab bar. */
     [data-ff-inbox-list] { padding-bottom: 90px !important; }
 
@@ -404,6 +406,7 @@
     const original = history[method];
     history[method] = function (...args) {
       const from = location.pathname;
+      if (method === 'pushState') rememberScroll();
       const result = original.apply(this, args);
       if (method === 'pushState') screenChange(from, 'push');
       syncFriendsAttr();
@@ -415,6 +418,7 @@
   }
   addEventListener('popstate', () => {
     screenChange(pathSeen, 'pop');
+    restoreProfileScroll();
     syncFriendsAttr();
     noteNavigation();
     coverStoryExit();
@@ -2439,6 +2443,7 @@
     if (to === from) return; // same screen (e.g. only the query changed)
     // The story viewer has its own presentation.
     if (from.startsWith('/stories/') || to.startsWith('/stories/')) return;
+    if (profileOf(from) && profileOf(from) === profileOf(to)) return; // another tab of the same profile
     const recentTap = Date.now() - lastTap.at < 1000;
     if (kind === 'push' && recentTap && lastTap.tab) kind = 'tab';
     // Some of Instagram's Back buttons open the previous page as a new one
@@ -2475,6 +2480,7 @@
     const check = () => {
       if (id !== navSeq) return mo.disconnect();
       const m = document.querySelector('main');
+      if (restoringScroll && performance.now() - t0 < 2500) return requestAnimationFrame(check);
       if (m !== main0 || (m && m.firstElementChild !== first0) || bigAdd || performance.now() - t0 > 3500) return done();
       requestAnimationFrame(check);
     };
@@ -2616,6 +2622,97 @@
   }
   const dialogOpen = () => [...document.querySelectorAll('[role="dialog"]')].some((d) => d.getBoundingClientRect().height > 0);
 
+  // The row of icons on a profile, by the last part of their links. One we
+  // don't know, and the row stays Instagram's.
+  const PROFILE_TABS = {
+    posts: ['Posts', 'squareshape.split.3x3'], reels: ['Reels', 'play.rectangle'], saved: ['Saved', 'bookmark'],
+    reposts: ['Reposts', 'arrow.2.squarepath'], tagged: ['Tagged', 'person.crop.square'],
+  };
+  function pageProfileTabs() {
+    if (!/^\/[\w.]+\/(\w+\/)?$/.test(location.pathname)) return null;
+    const list = [...document.querySelectorAll('[role="tablist"]')].find((l) => l.getBoundingClientRect().width > 0 && l.querySelector('a[href]'));
+    if (!list) return null;
+    const links = [...list.querySelectorAll('a[href]')];
+    const kinds = links.map((a) => new URL(a.href).pathname.split('/')[2] || 'posts');
+    const selected = links.findIndex((a) => a.getAttribute('aria-selected') === 'true');
+    const r = list.getBoundingClientRect();
+    if (links.length < 2 || selected < 0 || kinds.some((k) => !Object.hasOwn(PROFILE_TABS, k))) return null;
+    const onScreen = r.top > headerBottom() && r.bottom < innerHeight - 90;
+    if (onScreen && !uncovered(list)) return null;
+    return { list, links, kinds, selected, r };
+  }
+  // Whose profile this is, if it's one of a profile's tabs: '/name/' or ''.
+  function profileOf(path) {
+    const [, name, kind, rest] = /^\/([\w.]+)\/(?:(\w+)\/)?(.*)$/.exec(path) || [];
+    return name && !rest && (!kind || (kind !== 'posts' && Object.hasOwn(PROFILE_TABS, kind))) ? `/${name}/` : '';
+  }
+  // Switching tabs only changes the grid. It takes the current tab's place in
+  // the history, so Back leaves the profile instead of going through the tabs.
+  window.__ffProfileTab = (index) => {
+    haptic('selection');
+    const link = pageProfileTabs()?.links[index];
+    if (!link) return;
+    // Keep the page long enough to stay scrolled where it is while the new
+    // grid loads, or if it's short.
+    document.documentElement.style.setProperty('--ff-profile-hold', `${Math.ceil(scrollY + innerHeight)}px`);
+    document.documentElement.setAttribute('data-ff-profile-hold', profileOf(location.pathname));
+    try { findRouter().go(link.getAttribute('href'), { replace: true }); } catch (_) { link.click(); }
+    nativeBarsSoon();
+  };
+  // Instagram opens a profile at the top when you go back to it. Go back to
+  // where you were, as far down as there are posts; reaching the last of them
+  // makes Instagram load more, so follow along until we're there.
+  let restoringScroll = false; // the app keeps its picture of the old screen up meanwhile
+  const scrollByEntry = new Map(); // Instagram's key for a history entry -> scrollY
+  function rememberScroll() {
+    const key = history.state && history.state.key;
+    if (key && profileOf(location.pathname)) scrollByEntry.set(key, scrollY);
+  }
+  let restoreSeq = 0;
+  function restoreProfileScroll() {
+    const path = location.pathname;
+    const y = profileOf(path) && scrollByEntry.get(history.state && history.state.key);
+    if (!y) return;
+    const until = Date.now() + 6000;
+    let stop = false;
+    restoringScroll = true;
+    const id = ++restoreSeq;
+    const touched = () => { stop = true; };
+    addEventListener('touchstart', touched, { capture: true, passive: true, once: true });
+    const step = () => {
+      if (stop || Date.now() > until || location.pathname !== path || id !== restoreSeq) {
+        if (id === restoreSeq) restoringScroll = false;
+        return removeEventListener('touchstart', touched, true);
+      }
+      // Not before the profile itself is back: until then this is still the
+      // screen you're leaving.
+      if (pageProfileTabs()) {
+        const reach = Math.min(y, document.documentElement.scrollHeight - innerHeight);
+        if (Math.abs(scrollY - reach) > 1) window.scrollTo(0, reach);
+        if (reach >= y) stop = true;
+      }
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
+  // Load the other tabs' first posts once you've been on a profile a moment,
+  // so they're there when you switch. Again after a while, in case they expire.
+  const profilePreloads = new Map();
+  let profileSeen = { of: '', at: 0 };
+  function preloadProfileTabs(tabs) {
+    const of = tabs ? profileOf(location.pathname) : '';
+    if (of !== profileSeen.of) profileSeen = { of, at: Date.now() };
+    if (!of || document.hidden || Date.now() - profileSeen.at < 1500 || Date.now() - (profilePreloads.get(of) || 0) < 5 * 60000) return;
+    const r = findRouter();
+    if (!r || typeof r.prefetchRouteQueries !== 'function') return;
+    profilePreloads.set(of, Date.now());
+    tabs.links.filter((_, i) => i !== tabs.selected).forEach((link, i) => setTimeout(() => {
+      if (profileOf(location.pathname) !== of) return;
+      try { r.prefetchRouteQueries(link.getAttribute('href')); } catch (_) {}
+    }, i * 300));
+  }
+
   let lastTabs = [];
   let lastLinks = {};
   let hadTabs = false;
@@ -2661,9 +2758,23 @@
       if (r.width > 0 && (!onScreen || uncovered(el))) {
         feedSwitch = {
           x: r.left, y: Math.round(r.top + scrollY), width: r.width, height: r.height,
-          clipTop: Math.round(clipTop), friends: currentTab() === 'friends',
+          clipTop: Math.round(clipTop), selected: currentTab() === 'friends' ? 1 : 0,
+          items: [{ label: 'Following' }, { label: 'Friends' }],
         };
       }
+    }
+
+    const profile = zooming ? null : pageProfileTabs();
+    preloadProfileTabs(profile);
+    const held = document.documentElement.getAttribute('data-ff-profile-hold');
+    if (held && held !== profileOf(location.pathname)) document.documentElement.removeAttribute('data-ff-profile-hold');
+    let profileTabs = null;
+    if (profile) {
+      profileTabs = {
+        x: 16, y: Math.round(profile.r.top + scrollY + (profile.r.height - 34) / 2), width: profile.r.width - 32, height: 34,
+        clipTop: Math.round(headerBottom()), selected: profile.selected,
+        items: profile.kinds.map((k) => ({ label: PROFILE_TABS[k][0], symbol: PROFILE_TABS[k][1] })),
+      };
     }
 
     const tabsVisible = !typing && !zooming && (found ? uncovered(found.bar) : inbox && !dialogOpen());
@@ -2671,8 +2782,9 @@
     // never neither.
     markNative('tabs', tabsVisible && found ? found.bar : null);
     markNative('switch', feedSwitch ? el : null);
+    markNative('profile', profile ? profile.list : null);
 
-    const state = JSON.stringify({ tabs, selected: lastSelected, tabsVisible, feedSwitch });
+    const state = JSON.stringify({ tabs, selected: lastSelected, tabsVisible, feedSwitch, profileTabs });
     if (state === lastNativeBars) return;
     lastNativeBars = state;
     native('ffNativeBars', state);
@@ -2801,8 +2913,10 @@
   // Apple's menu at a button of ours: items are [title, what to do]. Returns
   // false where the app can't show one.
   let menuActions = [];
+  let menuCancelled = null;
   function nativeMenu(button, items) {
     if (!window.webkit?.messageHandlers?.ffMenu) return false;
+    menuCancelled = null;
     menuActions = items.map(([, action]) => action);
     const r = button.getBoundingClientRect();
     native('ffMenu', JSON.stringify({
@@ -2812,11 +2926,89 @@
     return true;
   }
   window.__ffMenuPick = (id) => { menuActions[+id]?.(); };
+  // `shown` is false if the app couldn't show the menu at all.
+  window.__ffMenuCancel = (shown) => { menuCancelled?.(shown); };
+
+  // Instagram's own pop-ups that are nothing but a list of buttons (the "…"
+  // menus) become Apple's too. Theirs stays open, unseen, and gets the choice.
+  let pageMenu = null; // the one being stood in for: { dialog, key }
+  let creatingUntil = 0; // our + menu is going through Instagram's
+  let tapPoint = { x: 0, y: 0, at: 0 };
+  addEventListener('pointerdown', (e) => { tapPoint = { x: e.clientX, y: e.clientY, at: Date.now() }; }, true);
+  const squeezed = (text) => text.replace(/\s+/g, '');
+  const menuTitle = (el) => el.innerText.trim();
+  function menuItems(dialog) {
+    if (!dialog.getBoundingClientRect().height || dialog.querySelector('input, textarea, img, video, [contenteditable], [role="dialog"]')) return null;
+    const all = [...dialog.querySelectorAll('button, a[href], [role="button"]')];
+    if (all.length > 14) return null;
+    const items = all.filter((el) => menuTitle(el) && !all.some((o) => o !== el && o.contains(el)));
+    const rest = items.reduce((text, el) => text.replace(squeezed(el.textContent), ''), squeezed(dialog.textContent));
+    return items.length < 2 || rest || items.some((el) => /\n/.test(menuTitle(el))) ? null : items;
+  }
+  const isRed = (el) => [el, ...el.querySelectorAll('*')].some((e) => {
+    const m = /rgba?\((\d+), (\d+), (\d+)/.exec(getComputedStyle(e).color);
+    return !!m && +m[1] > 180 && +m[2] < 110 && +m[3] < 130;
+  });
+  function checkPageMenu() {
+    let dialog = null;
+    let items = null;
+    // Chats keep their own menus.
+    if (window.webkit?.messageHandlers?.ffMenu && !location.pathname.startsWith('/direct/')) {
+      for (const d of document.querySelectorAll('[role="dialog"]')) if ((items = menuItems(d))) { dialog = d; break; }
+    }
+    if (!dialog) {
+      if (pageMenu) { pageMenu = null; markNative('menu', null); }
+      return;
+    }
+    const key = items.map(menuTitle).join('\n');
+    if (pageMenu && pageMenu.dialog === dialog && pageMenu.key === key) return;
+    const menu = pageMenu = { dialog, key };
+    markNative('menu', dialog);
+    if (Date.now() < creatingUntil) return;
+
+    // If it's still there a while after a choice, let it be seen.
+    const showIfStuck = () => setTimeout(() => { if (pageMenu === menu) markNative('menu', null); }, 1200);
+    const cancel = items.find((el) => menuTitle(el) === 'Cancel');
+    const choices = items.filter((el) => el !== cancel).map((el) => ({ el, title: menuTitle(el), danger: isRed(el) }));
+    menuActions = choices.map(({ el, title }) => () => {
+      const post = title === 'Copy link' && items.find((i) => /^\/[\w./]*(p|reel)\/[\w-]+/.test(i.getAttribute('href') || ''));
+      if (post) return copyLink(new URL(post.getAttribute('href'), location.origin).href);
+      const go = () => {
+        if (el.isConnected && menuTitle(el) === title) el.click();
+        showIfStuck();
+      };
+      if (title !== 'Unfollow') return go();
+      // One stray tap shouldn't unfollow. (After the menu has gone away: the
+      // app shows one at a time.)
+      setTimeout(() => { if (confirm('Unfollow this account?')) go(); else close(); }, 700);
+    });
+    // Instagram's own Copy link can't reach the clipboard from here.
+    const copyLink = async (link) => {
+      try { await navigator.clipboard.writeText(link); toast('Link copied'); } catch (_) { toast("Couldn't copy the link"); }
+      close();
+    };
+    const close = () => {
+      if (cancel && cancel.isConnected) cancel.click();
+      else dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+      showIfStuck();
+    };
+    menuCancelled = (shown) => {
+      if (pageMenu !== menu) return;
+      if (!shown) return markNative('menu', null);
+      close();
+    };
+    const r = dialog.getBoundingClientRect();
+    const tapped = Date.now() - tapPoint.at < 5000;
+    native('ffMenu', JSON.stringify({
+      items: choices.map(({ title, danger }, i) => ({ id: String(i), title, danger })),
+      x: tapped ? tapPoint.x : r.left + r.width / 2, y: tapped ? tapPoint.y : r.top,
+    }));
+  }
 
   // Picked from Apple's + menu: pick the same in Instagram's, once the app has
   // opened that. Must click right away, not after waiting: the photo picker
   // only opens straight from a tap. Returns whether it was there.
-  window.__ffCreate = (name) => {
+  window.__ffCreate = (name, last) => {
     const label = [...document.querySelectorAll('span, div')].find((el) => {
       if (el.childElementCount || el.textContent.trim() !== name || el.closest(OWN_UI)) return false;
       const r = el.getBoundingClientRect();
@@ -2824,6 +3016,7 @@
     });
     const item = label && label.closest('a, button, [role="button"], [role="menuitem"]');
     if (item) item.click();
+    else if (last) { creatingUntil = 0; markNative('menu', null); } // choose from Instagram's then
     return !!item;
   };
 
@@ -2831,6 +3024,7 @@
     const found = headerButtons[id] && headerButtons[id].button.isConnected ? headerButtons[id] : pageHeaderButtons()[id];
     if (!found) return;
     haptic('light');
+    if (id === 'create') creatingUntil = Date.now() + 4000;
     found.button.click();
   };
   // While you type in Apple's box, the page's own mustn't take the keyboard.
@@ -2949,6 +3143,7 @@
   function observe() {
     if (!document.body) return requestAnimationFrame(observe);
     new MutationObserver((mutations) => {
+      checkPageMenu(); // now, before it's drawn
       nativeBarsSoon();
       if (onlyOwnChanges(mutations)) return;
       // Back on the feed: put the stories row, tabs and Friends list in
