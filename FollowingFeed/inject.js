@@ -70,6 +70,12 @@
     /* Bottom nav bar floats above the keyboard while typing: hide it then. */
     html[data-ff-typing] [data-ff-nav] { display: none !important; }
 
+    /* Apple's versions of these are showing (section 13). Ours and Instagram's
+       keep their place, so we can read from them, but aren't seen. */
+    [data-ff-native] { opacity: 0 !important; }
+    /* Room to scroll the last chats clear of the tab bar. */
+    [data-ff-inbox-list] { padding-bottom: 90px !important; }
+
     /* Stories row we add to the top of the Following feed. */
     #ff-stories {
       display: flex; gap: 14px; overflow-x: auto; overflow-y: hidden;
@@ -485,7 +491,13 @@
       const button = el.closest('a, button, [role="button"]');
       if (!button) continue;
       if (el.textContent.trim() === 'Not now') continue; // only remove alongside an Open-app button
-      hide(button);
+      // On a banner of its own: hide all of it, not just the button, or its
+      // close button stays behind.
+      let layer = button;
+      while (layer && layer !== document.body && getComputedStyle(layer).position !== 'fixed') layer = layer.parentElement;
+      const banner = layer && layer !== document.body && layer.getBoundingClientRect().height < 160 &&
+        !layer.querySelector('a[href="/explore/"], a[href^="/direct/"]');
+      hide(banner ? layer : button);
     }
   }
 
@@ -1813,7 +1825,18 @@
     for (const el of [avatar, name]) {
       el.addEventListener('click', (e) => { e.preventDefault(); navigate(`/${m.user.username}/`, { replace: false }); });
     }
-    more.addEventListener('click', () => openPost(m.code));
+    more.addEventListener('click', () => {
+      const shown = nativeMenu(more, [
+        ['View Post', () => openPost(m.code)],
+        ['View Profile', () => navigate(`/${m.user.username}/`, { replace: false })],
+        [m.has_viewer_saved ? 'Remove from Saved' : 'Save', () => card.querySelector('.ff-save').click()],
+        ['Copy Link', async () => {
+          try { await navigator.clipboard.writeText(`https://www.instagram.com/p/${m.code}/`); toast('Link copied'); } catch (_) { toast("Couldn't copy the link"); }
+        }],
+        ['Share…', () => card.querySelector('.ff-share').click()],
+      ]);
+      if (!shown) openPost(m.code);
+    });
 
     // Media: one slide per photo/video; each loads only when needed.
     const wrap = document.createElement('div');
@@ -2387,6 +2410,7 @@
     return null;
   }
   function tabBarRect() {
+    if (document.querySelector('[data-ff-native="tabs"]')) return null; // Apple's bar stays put by itself
     const link = document.querySelector('a[href="/explore/"], a[href^="/direct/inbox"]');
     const bar = link && bottomBarOf(link);
     if (!bar) return null;
@@ -2444,6 +2468,7 @@
     if (root) mo.observe(root, { childList: true, subtree: true });
     const done = () => {
       mo.disconnect();
+      reportNativeBars();
       // Two frames: the new screen has been painted before the cover lifts.
       requestAnimationFrame(() => requestAnimationFrame(() => native('ffNav', JSON.stringify({ type: 'ready', id }))));
     };
@@ -2530,6 +2555,328 @@
     }
   }, true);
 
+  // ---- 13. Apple's tab bar and Following / Friends switch ---------------------
+  // Drawn by the app (NativeBars.swift) over the page's own, which stay there
+  // unseen. We tell it what to show; it calls __ffOpenTab and __ffShowFeed.
+  const TAB_ORDER = ['home', 'search', 'messages', 'profile'];
+  function tabKind(a) {
+    const path = new URL(a.href, location.origin).pathname;
+    if (path === '/') return 'home';
+    if (path === '/explore/' || path.startsWith('/explore/search')) return 'search';
+    if (path.startsWith('/direct/')) return 'messages';
+    if (/^\/[\w.]+\/$/.test(path) && a.querySelector('img')) return 'profile';
+    return null;
+  }
+  // Instagram's bar and its links: { bar, links: { home, search… } }, or null
+  // if it isn't there or isn't what we expect.
+  function pageTabs() {
+    for (const a of document.querySelectorAll('a[href="/explore/"], a[href^="/direct/inbox"]')) {
+      const bar = bottomBarOf(a);
+      if (!bar) continue;
+      const links = {};
+      for (const link of bar.querySelectorAll('a[href]')) {
+        const kind = link.getBoundingClientRect().width > 0 && tabKind(link);
+        if (kind && !links[kind]) links[kind] = link;
+      }
+      if (TAB_ORDER.every((k) => links[k])) return { bar, links };
+    }
+    return null;
+  }
+  // Is `el` what you'd touch at its middle, or is something (a sheet) over it?
+  function uncovered(el) {
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return !hit || el.contains(hit) || hit.contains(el);
+  }
+  // Bottom edge of the header that stays at the top of the screen.
+  function headerBottom() {
+    for (let el = document.elementFromPoint(innerWidth / 2, 4); el && el !== document.body; el = el.parentElement) {
+      if (!/fixed|sticky/.test(getComputedStyle(el).position)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.height < 160) return Math.max(0, r.bottom);
+    }
+    return 0;
+  }
+
+  function markNative(name, el) {
+    for (const old of document.querySelectorAll(`[data-ff-native="${name}"]`)) if (old !== el) old.removeAttribute('data-ff-native');
+    if (el && !el.hasAttribute('data-ff-native')) el.setAttribute('data-ff-native', name);
+  }
+
+  // The inbox is a tab, but Instagram shows no bar there. We keep ours, with
+  // the links as last seen. (Not in chats: those have the message box there.)
+  const INBOX = /^\/direct\/(inbox|general|requests)\/?$/;
+  function markInboxList(on) {
+    const old = document.querySelector('[data-ff-inbox-list]');
+    if (!on) return old && old.removeAttribute('data-ff-inbox-list');
+    if (old) return;
+    for (let el = document.elementFromPoint(innerWidth / 2, innerHeight - 110); el && el !== document.body; el = el.parentElement) {
+      if (/auto|scroll/.test(getComputedStyle(el).overflowY)) return el.setAttribute('data-ff-inbox-list', '');
+    }
+  }
+  const dialogOpen = () => [...document.querySelectorAll('[role="dialog"]')].some((d) => d.getBoundingClientRect().height > 0);
+
+  let lastTabs = [];
+  let lastLinks = {};
+  let hadTabs = false;
+  let lastSelected = null;
+  let lastNativeBars = '';
+  function reportNativeBars() {
+    reportNativeHeader();
+    if (!window.webkit?.messageHandlers?.ffNativeBars || !document.body) return;
+    // A text box taken off the page while focused doesn't say it lost focus.
+    if (!document.activeElement?.matches(TEXT_INPUT)) document.documentElement.removeAttribute('data-ff-typing');
+    const typing = document.documentElement.hasAttribute('data-ff-typing');
+    const zooming = !!document.getElementById('ff-zoom');
+    const inStory = location.pathname.startsWith('/stories/');
+
+    const found = inStory ? null : pageTabs();
+    if (found) {
+      const here = location.pathname;
+      const profile = new URL(found.links.profile.href).pathname;
+      const at = here === '/' ? 0 : here.startsWith('/explore/') ? 1 : here.startsWith('/direct/') ? 2 : here === profile ? 3 : -1;
+      if (at >= 0) lastSelected = at; // on a post or someone's profile: the tab you came from
+      lastTabs = TAB_ORDER.map((kind) => ({
+        kind,
+        label: { home: 'Home', search: 'Search', messages: 'Messages', profile: 'Profile' }[kind],
+        badge: kind === 'messages' ? (/\d+\+?/.exec(found.links[kind].textContent) || [null])[0] : null,
+        image: kind === 'profile' ? found.links[kind].querySelector('img').src : null,
+      }));
+      for (const kind of TAB_ORDER) lastLinks[kind] = found.links[kind].getAttribute('href');
+    }
+    const inbox = !found && lastTabs.length > 0 && INBOX.test(location.pathname);
+    if (inbox) lastSelected = TAB_ORDER.indexOf('messages');
+    markInboxList(inbox);
+    // While you type, the page's bar is taken away but the screen still has one.
+    const inChat = location.pathname.startsWith('/direct/') && !INBOX.test(location.pathname);
+    const tabs = found || inbox || (typing && hadTabs && !inStory && !inChat) ? lastTabs : [];
+    hadTabs = tabs.length > 0;
+
+    let feedSwitch = null;
+    const el = document.getElementById('ff-tabs');
+    if (el && onFollowingFeed() && !zooming) {
+      const r = el.getBoundingClientRect();
+      const clipTop = headerBottom();
+      const onScreen = r.top > clipTop && r.bottom < innerHeight - 90;
+      if (r.width > 0 && (!onScreen || uncovered(el))) {
+        feedSwitch = {
+          x: r.left, y: Math.round(r.top + scrollY), width: r.width, height: r.height,
+          clipTop: Math.round(clipTop), friends: currentTab() === 'friends',
+        };
+      }
+    }
+
+    const tabsVisible = !typing && !zooming && (found ? uncovered(found.bar) : inbox && !dialogOpen());
+    // Hide the page's versions only while Apple's are showing, so there's
+    // never neither.
+    markNative('tabs', tabsVisible && found ? found.bar : null);
+    markNative('switch', feedSwitch ? el : null);
+
+    const state = JSON.stringify({ tabs, selected: lastSelected, tabsVisible, feedSwitch });
+    if (state === lastNativeBars) return;
+    lastNativeBars = state;
+    native('ffNativeBars', state);
+  }
+  let nativeBarsDue = false;
+  function nativeBarsSoon() {
+    if (nativeBarsDue) return;
+    nativeBarsDue = true;
+    setTimeout(() => { nativeBarsDue = false; reportNativeBars(); }, 80);
+  }
+  for (const type of ['focusin', 'focusout', 'resize']) addEventListener(type, () => setTimeout(nativeBarsSoon, 110));
+  setInterval(reportNativeBars, 1000);
+
+  window.__ffOpenTab = (kind) => {
+    const found = pageTabs();
+    if (found) return found.links[kind]?.click(); // on through the tap handler above
+    // No links on this screen (the inbox): go there ourselves.
+    haptic('selection');
+    if (kind === 'messages' && INBOX.test(location.pathname)) return document.querySelector('[data-ff-inbox-list]')?.scrollTo({ top: 0, behavior: 'smooth' });
+    if (!lastLinks[kind]) return;
+    lastTap = { at: Date.now(), tab: true, back: false };
+    navigate(kind === 'home' ? HOME : lastLinks[kind], { replace: false });
+  };
+  // ---- 14. Apple's search box and header buttons ------------------------------
+  // Drawn by the app (NativeHeader.swift) over the page's own.
+  const HEADER_ICONS = {
+    Back: 'back', Create: 'create', 'New post': 'create', Notifications: 'notifications',
+    Options: 'options', Settings: 'options', 'New message': 'compose', 'New Message': 'compose',
+  };
+  let headerButtons = {};
+  // The header's icon buttons we have an Apple version of. Chats and stories
+  // keep their own headers.
+  function pageHeaderButtons() {
+    const found = {};
+    const p = location.pathname;
+    if (p.startsWith('/stories/') || (p.startsWith('/direct/') && !INBOX.test(p))) return found;
+    for (const svg of document.querySelectorAll('svg[aria-label]')) {
+      const id = HEADER_ICONS[svg.getAttribute('aria-label')];
+      if (!id || found[id] || svg.closest('article')) continue;
+      const r = svg.getBoundingClientRect();
+      if (!r.width || r.top < 0 || r.bottom > 60) continue;
+      const button = svg.closest('a, button, [role="button"]');
+      // On the feed, Back is the hidden arrow beside the title.
+      if (!button || (id === 'back' && onFollowingFeed()) || !uncovered(svg)) continue;
+      found[id] = { button, svg, r };
+    }
+    return found;
+  }
+  // A new-activity dot next to an icon: something small and red.
+  function hasDot(button) {
+    return [...button.querySelectorAll('div, span')].some((el) => {
+      const r = el.getBoundingClientRect();
+      if (r.width < 3 || r.width > 24 || r.height > 24) return false;
+      const m = /rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?/.exec(getComputedStyle(el).backgroundColor);
+      return !!m && +m[1] > 200 && +m[2] < 100 && +m[3] < 120 && m[4] !== '0';
+    });
+  }
+  function pageSearchBox() {
+    if (INBOX.test(location.pathname)) return inboxSearchBox();
+    if (!SEARCH_ONLY.test(location.pathname)) return null;
+    const input = document.querySelector('input[type="search"]');
+    const box = input && (input.closest('label') || input);
+    const r = box && box.getBoundingClientRect();
+    if (!r || !r.width || r.top < 0 || r.top > 60 || !uncovered(box)) return null;
+    const cancel = [...document.querySelectorAll('button, [role="button"]')].find((b) => {
+      const c = b.getBoundingClientRect();
+      return b.textContent.trim() === 'Cancel' && c.width > 0 && c.bottom < 70;
+    });
+    return { input, box, cancel, r };
+  }
+
+  function inboxSearchBox() {
+    const input = [...document.querySelectorAll('input[name="searchInput"]')].find((i) => i.getBoundingClientRect().width > 0);
+    const box = input && (input.closest('label') || input);
+    const r = box && box.getBoundingClientRect();
+    if (!r || r.top < 60 || r.top > 200 || !uncovered(box)) return null;
+    // While searching, an arrow beside the box closes it.
+    const arrow = [...document.querySelectorAll('svg[aria-label="Back"]')].find((s) => {
+      const a = s.getBoundingClientRect();
+      return a.width > 0 && a.top > r.top - 10 && a.bottom < r.bottom + 10;
+    });
+    return { input, box, cancel: arrow && arrow.closest('a, button, [role="button"]'), r };
+  }
+  function pageInboxTabs() {
+    if (!INBOX.test(location.pathname)) return null;
+    const list = document.querySelector('[role="tablist"]');
+    const r = list && list.getBoundingClientRect();
+    const tabs = list ? [...list.querySelectorAll('[role="tab"]')] : [];
+    if (!r || !r.width || r.top > 120 || tabs.length < 2 || !uncovered(list)) return null;
+    return { list, tabs, r };
+  }
+
+  let lastNativeHeader = '';
+  function reportNativeHeader() {
+    if (!window.webkit?.messageHandlers?.ffNativeHeader || !document.body) return;
+    const zooming = !!document.getElementById('ff-zoom');
+    headerButtons = zooming ? {} : pageHeaderButtons();
+    const search = zooming ? null : pageSearchBox();
+    const inboxTabs = zooming ? null : pageInboxTabs();
+
+    const hidden = new Set(Object.values(headerButtons).map((b) => b.svg));
+    if (inboxTabs) hidden.add(inboxTabs.list);
+    if (search) { hidden.add(search.box); if (search.cancel) hidden.add(search.cancel); }
+    for (const old of document.querySelectorAll('[data-ff-native="header"]')) if (!hidden.has(old)) old.removeAttribute('data-ff-native');
+    for (const el of hidden) if (!el.hasAttribute('data-ff-native')) el.setAttribute('data-ff-native', 'header');
+
+    const state = JSON.stringify({
+      buttons: Object.entries(headerButtons).map(([id, { button, svg, r }]) => ({
+        id, label: svg.getAttribute('aria-label'), dot: hasDot(button),
+        x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
+      })),
+      search: search && {
+        y: search.r.top, height: search.r.height, text: search.input.value,
+        active: !!search.cancel,
+      },
+      tabs: inboxTabs && {
+        y: inboxTabs.r.top, height: inboxTabs.r.height, titles: inboxTabs.tabs.map((t) => t.textContent.trim()),
+        selected: inboxTabs.tabs.findIndex((t) => t.getAttribute('aria-selected') === 'true'),
+      },
+    });
+    if (state === lastNativeHeader) return;
+    lastNativeHeader = state;
+    native('ffNativeHeader', state);
+  }
+
+  // Apple's menu at a button of ours: items are [title, what to do]. Returns
+  // false where the app can't show one.
+  let menuActions = [];
+  function nativeMenu(button, items) {
+    if (!window.webkit?.messageHandlers?.ffMenu) return false;
+    menuActions = items.map(([, action]) => action);
+    const r = button.getBoundingClientRect();
+    native('ffMenu', JSON.stringify({
+      items: items.map(([title], i) => ({ id: String(i), title })),
+      x: r.left + r.width / 2, y: r.top + r.height / 2,
+    }));
+    return true;
+  }
+  window.__ffMenuPick = (id) => { menuActions[+id]?.(); };
+
+  // Picked from Apple's + menu: pick the same in Instagram's, once the app has
+  // opened that. Must click right away, not after waiting: the photo picker
+  // only opens straight from a tap. Returns whether it was there.
+  window.__ffCreate = (name) => {
+    const label = [...document.querySelectorAll('span, div')].find((el) => {
+      if (el.childElementCount || el.textContent.trim() !== name || el.closest(OWN_UI)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.top < 200;
+    });
+    const item = label && label.closest('a, button, [role="button"], [role="menuitem"]');
+    if (item) item.click();
+    return !!item;
+  };
+
+  window.__ffHeaderTap = (id) => {
+    const found = headerButtons[id] && headerButtons[id].button.isConnected ? headerButtons[id] : pageHeaderButtons()[id];
+    if (!found) return;
+    haptic('light');
+    found.button.click();
+  };
+  // While you type in Apple's box, the page's own mustn't take the keyboard.
+  let appleTyping = false;
+  const focusInput = HTMLElement.prototype.focus;
+  HTMLElement.prototype.focus = function (...args) {
+    if (appleTyping && this.name === 'searchInput') return;
+    return focusInput.apply(this, args);
+  };
+
+  window.__ffInboxTab = (index) => {
+    haptic('selection');
+    pageInboxTabs()?.tabs[index]?.click();
+    nativeBarsSoon();
+  };
+  window.__ffSearch = (action, text) => {
+    const search = pageSearchBox();
+    if (!search) return;
+    const { input } = search;
+    if (action === 'end') { appleTyping = false; return; }
+    if (action === 'begin') appleTyping = true;
+    if (action === 'begin' && input.name === 'searchInput') {
+      // In Messages this swaps the box for a new one, which then takes focus
+      // (see below); so only tell the page about it.
+      input.dispatchEvent(new FocusEvent('focus'));
+      input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      input.click();
+    } else if (action === 'begin') {
+      // Shows recent searches. Focus only on the page's side: the keyboard
+      // belongs to Apple's box.
+      input.focus({ preventScroll: true });
+      input.click();
+    } else if (action === 'text') {
+      // The way React hears about typing.
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, text);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    } else if (action === 'cancel') {
+      appleTyping = false;
+      input.blur();
+      search.cancel?.click();
+    }
+    nativeBarsSoon();
+  };
+
+  window.__ffShowFeed = (tab) => { if (tab !== currentTab()) setTab(tab); };
+
   // Pressed state on buttons and icons (not on big areas like photos), the
   // way native controls dim while your finger is on them.
   let pressed = null;
@@ -2602,6 +2949,7 @@
   function observe() {
     if (!document.body) return requestAnimationFrame(observe);
     new MutationObserver((mutations) => {
+      nativeBarsSoon();
       if (onlyOwnChanges(mutations)) return;
       // Back on the feed: put the stories row, tabs and Friends list in
       // place in this same frame, not 250ms later.

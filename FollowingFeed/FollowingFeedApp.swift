@@ -27,6 +27,8 @@ struct FollowingFeedApp: App {
                 // bar ends up a keyboard-height too high and text boxes can
                 // lose focus mid-tap.
                 .ignoresSafeArea(.keyboard)
+                // The page runs behind Apple's tab bar (see NativeBars).
+                .ignoresSafeArea(.container, edges: .bottom)
         }
     }
 }

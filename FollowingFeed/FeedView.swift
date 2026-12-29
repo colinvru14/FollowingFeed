@@ -28,7 +28,7 @@ struct FeedView: UIViewRepresentable {
                 WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)
             )
         }
-        for name in ["ffBars", "ffNav", "ffHaptic", "ffLoaded"] {
+        for name in ["ffBars", "ffNav", "ffHaptic", "ffLoaded", "ffNativeBars", "ffNativeHeader", "ffMenu"] {
             config.userContentController.add(context.coordinator, name: name)
         }
 
@@ -52,6 +52,9 @@ struct FeedView: UIViewRepresentable {
         let container = FeedContainerView(webView: webView)
         context.coordinator.webView = webView
         context.coordinator.transitions = ScreenTransitions(container: container)
+        context.coordinator.container = container
+        context.coordinator.nativeBars = NativeBars(container: container)
+        context.coordinator.nativeHeader = NativeHeader(webView: webView)
         let cover = LoadingCover(container: container)
         context.coordinator.loadingCover = cover
         cover.show()
@@ -88,6 +91,9 @@ struct FeedView: UIViewRepresentable {
         weak var webView: WKWebView?
         var transitions: ScreenTransitions?
         var loadingCover: LoadingCover?
+        weak var container: FeedContainerView?
+        var nativeBars: NativeBars?
+        var nativeHeader: NativeHeader?
         let onBarColors: (UIColor?, UIColor?) -> Void
 
         init(onBarColors: @escaping (UIColor?, UIColor?) -> Void) {
@@ -100,6 +106,21 @@ struct FeedView: UIViewRepresentable {
             case "ffNav": navigation(message)
             case "ffHaptic": if let kind = message.body as? String { Haptics.play(kind) }
             case "ffLoaded": loadingCover?.hide()
+            case "ffMenu":
+                if let json = message.body as? String, let webView,
+                   let menu = try? JSONDecoder().decode(NativeMenu.self, from: Data(json.utf8)) {
+                    NativeMenus.show(menu, over: webView)
+                }
+            case "ffNativeHeader":
+                if let json = message.body as? String,
+                   let state = try? JSONDecoder().decode(NativeHeaderState.self, from: Data(json.utf8)) {
+                    nativeHeader?.update(state)
+                }
+            case "ffNativeBars":
+                if let json = message.body as? String,
+                   let state = try? JSONDecoder().decode(NativeBarState.self, from: Data(json.utf8)) {
+                    nativeBars?.update(state)
+                }
             default: break
             }
         }
@@ -131,6 +152,8 @@ struct FeedView: UIViewRepresentable {
                 guard let rgb = dict[key] as? [Double], rgb.count == 3 else { return nil }
                 return UIColor(red: rgb[0] / 255, green: rgb[1] / 255, blue: rgb[2] / 255, alpha: 1)
             }
+            // Behind the home indicator, on screens that stop above it.
+            container?.backgroundColor = color("bottom") ?? .systemBackground
             onBarColors(color("top"), color("bottom"))
         }
 
@@ -192,6 +215,16 @@ struct FeedView: UIViewRepresentable {
                 else { UIApplication.shared.open(url) }
             }
             return nil
+        }
+
+        func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+            NativeMenus.alert(message, cancellable: false, over: webView) { _ in completionHandler() }
+        }
+
+        func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+            NativeMenus.alert(message, cancellable: true, over: webView, completion: completionHandler)
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {

@@ -6,14 +6,48 @@ import WebKit
 final class FeedContainerView: UIView {
     let webView: WKWebView
 
+    /// Apple's tab bar (see NativeBars), always in front of everything else.
+    var tabBar: UITabBar? {
+        didSet {
+            oldValue?.removeFromSuperview()
+            if let tabBar { addSubview(tabBar) }
+        }
+    }
+
+    /// Screens with the tab bar run to the bottom edge of the display, behind
+    /// it. The others (chats, stories) stop above the home indicator.
+    var pageHasTabBar = false {
+        didSet { if pageHasTabBar != oldValue { setNeedsLayout() } }
+    }
+
     init(webView: WKWebView) {
         self.webView = webView
         super.init(frame: .zero)
         clipsToBounds = true
         backgroundColor = .systemBackground
-        webView.frame = bounds
-        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(webView)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        var page = bounds
+        if !pageHasTabBar { page.size.height -= safeAreaInsets.bottom }
+        if webView.frame != page { webView.frame = page }
+        if let tabBar {
+            let height = tabBar.sizeThatFits(bounds.size).height
+            let full = max(height, 49 + safeAreaInsets.bottom)
+            tabBar.frame = CGRect(x: 0, y: bounds.height - full, width: bounds.width, height: full)
+        }
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        setNeedsLayout()
+    }
+
+    override func didAddSubview(_ subview: UIView) {
+        super.didAddSubview(subview)
+        if let tabBar, subview !== tabBar { bringSubviewToFront(tabBar) }
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
