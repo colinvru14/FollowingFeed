@@ -35,6 +35,7 @@ struct NativeBarState: Decodable {
     let feedSwitch: Segments?
     /// Posts / Saved / Tagged… on a profile.
     let profileTabs: Segments?
+    let backSwipe: ScreenTransitions.BackSwipe
 }
 
 final class NativeBars: NSObject, UITabBarDelegate {

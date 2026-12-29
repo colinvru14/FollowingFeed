@@ -32,7 +32,10 @@ final class FeedContainerView: UIView {
         super.layoutSubviews()
         var page = bounds
         if !pageHasTabBar { page.size.height -= safeAreaInsets.bottom }
-        if webView.frame != page { webView.frame = page }
+        // (By bounds and centre: it may be mid-slide.)
+        if webView.bounds.size != page.size { webView.bounds.size = page.size }
+        let center = CGPoint(x: page.midX, y: page.midY)
+        if webView.center != center { webView.center = center }
         if let tabBar {
             let height = tabBar.sizeThatFits(bounds.size).height
             let full = max(height, 49 + safeAreaInsets.bottom)
@@ -60,184 +63,317 @@ final class FeedContainerView: UIView {
 /// with no animation. inject.js reports each change the moment it starts and
 /// again once the new page is drawn. In between, a native transition plays:
 ///
-/// - push (opening a profile, post…): a blank page in the page's colour slides
-///   in from the right over a snapshot of the old one, like a navigation
-///   controller, and the real page fades in on it once it's ready.
+/// - push (opening a profile, post…): the web view itself slides in from the
+///   right over a picture of the old page, like a navigation controller. It's
+///   blank until the new page is ready, which then fades in, mid-slide or not.
 /// - pop (Back): the current page slides off to the right, revealing a
-///   snapshot of the page underneath (kept from when you left it, and
-///   Instagram restores its scroll position, so they match).
-/// - tab (bottom bar): no slide; a quick crossfade.
-/// - swipe: iOS's own edge swipe already animated it: just drop the snapshot.
+///   picture of the page underneath (kept from when you left it, and the page
+///   goes back to the same scroll position, so they match).
+/// - swipe: the same, following your finger from the left edge. We do this
+///   ourselves: WebKit's own gesture only moves the web page, and Apple's
+///   title and buttons on top of it would stay behind.
+/// - tab (bottom bar): the other tab as you last saw it, at once, until the
+///   real one is ready.
 ///
-/// The bottom tab bar stays still through all of it, like a tab bar controller.
-final class ScreenTransitions {
+/// Apple's tab bar is above all of this and stays still.
+final class ScreenTransitions: NSObject, UIGestureRecognizerDelegate {
     enum Kind: String { case push, pop, tab, swipe }
 
+    /// Who handles a swipe from the left edge on this screen.
+    enum BackSwipe: String, Decodable {
+        /// A screen you can go back from.
+        case own
+        /// Stories: WebKit's gesture, as they have their own presentation.
+        case web
+        /// A tab's first screen: nothing to go back to.
+        case none
+    }
+    var backSwipe = BackSwipe.none {
+        didSet {
+            guard backSwipe != oldValue else { return }
+            edgePan.isEnabled = backSwipe == .own
+            container?.webView.allowsBackForwardNavigationGestures = backSwipe == .web
+        }
+    }
+
     private weak var container: FeedContainerView?
-    private var overlays: [UIView] = []
+    /// Views drawn over the web view, to fade away once the page is ready.
+    private var covers: [UIView] = []
+    /// Everything else to clear when a transition ends.
+    private var extras: [UIView] = []
+    private var animator: UIViewPropertyAnimator?
     private var currentID = -1
-    private var animating = false
     private var isReady = false
-    private var revealing = false
     private var timeout: DispatchWorkItem?
-    /// Snapshots of the pages below the current one, for pop transitions.
+    /// Pictures of the pages below the current one, for going back.
     private var backStack: [UIView] = []
     private let maxBackStack = 10
+    /// Each tab's first screen, as last seen.
+    private var tabPictures: [String: UIView] = [:]
+
+    private let edgePan = UIScreenEdgePanGestureRecognizer()
+    /// The page being swiped away, the one under it, and the shade on that.
+    private var swipe: (page: UIView, below: UIView, dim: UIView, fromStack: Bool)?
+    /// Let go far enough to go back; the page hasn't said it's going yet.
+    private var swipeAwaitsPage = false
 
     // Durations close to UINavigationController's.
-    private let slideDuration: TimeInterval = 0.42
-    private let fadeDuration: TimeInterval = 0.18
+    private let slideDuration: TimeInterval = 0.4
+    private let fadeDuration: TimeInterval = 0.15
 
     init(container: FeedContainerView) {
         self.container = container
+        super.init()
+        edgePan.edges = .left
+        edgePan.isEnabled = false
+        edgePan.delegate = self
+        edgePan.addTarget(self, action: #selector(edgePanned))
+        container.addGestureRecognizer(edgePan)
     }
 
-    func start(id: Int, kind: Kind, background: UIColor, navRect: CGRect?) {
-        finishNow()
+    /// `from` and `to` name the tabs whose first screens these are, if any.
+    func start(id: Int, kind: Kind, background: UIColor, from: String?, to: String?) {
         guard let container else { return }
+        if kind == .swipe, swipeAwaitsPage {
+            // Our own swipe: it's on screen already.
+            swipeAwaitsPage = false
+            currentID = id
+            isReady = false
+            return
+        }
+        finishNow()
         let webView = container.webView
-
-        switch kind {
-        case .swipe:
+        if kind == .swipe { // WebKit's: it animated already
             if !backStack.isEmpty { backStack.removeLast() }
             return
-        case .tab:
-            backStack.removeAll()
-        case .push, .pop:
-            break
         }
-
         guard let old = webView.snapshotView(afterScreenUpdates: false) else { return }
         old.frame = webView.frame
         currentID = id
         isReady = false
-        revealing = false
-        let width = container.bounds.width
-
-        // The bottom tab bar, pinned on top so it doesn't move.
-        var tabBar: UIView?
-        if let navRect, navRect.height > 0,
-           let bar = webView.resizableSnapshotView(from: navRect, afterScreenUpdates: false, withCapInsets: .zero) {
-            bar.frame = navRect.offsetBy(dx: webView.frame.minX, dy: webView.frame.minY)
-            tabBar = bar
-        }
 
         switch kind {
         case .push:
-            let page = placeholder(background: background, frame: webView.frame)
+            let width = container.bounds.width
+            let blank = placeholder(background: background, frame: webView.bounds)
             let dim = dimView(over: old)
-            container.addSubview(old)
-            container.addSubview(page)
-            addEdgeShadow(to: page)
-            if let tabBar { container.addSubview(tabBar) }
-            overlays = [old, page] + (tabBar.map { [$0] } ?? [])
-            page.transform = CGAffineTransform(translationX: width, y: 0)
-            animating = true
-            slide {
-                page.transform = .identity
+            container.insertSubview(old, belowSubview: webView)
+            webView.addSubview(blank)
+            covers = [blank]
+            extras = [old, dim]
+            setEdgeShadow(on: webView, true)
+            webView.transform = CGAffineTransform(translationX: width, y: 0)
+            animate(slideDuration) {
+                webView.transform = .identity
                 old.transform = CGAffineTransform(translationX: -width * 0.3, y: 0)
                 dim.alpha = 0.12
             } completion: { [weak self] in
                 guard let self else { return }
-                // Keep the old page's snapshot for the way back.
-                dim.removeFromSuperview()
-                old.removeFromSuperview()
-                old.transform = .identity
-                self.backStack.append(old)
-                if self.backStack.count > self.maxBackStack { self.backStack.removeFirst() }
-                self.overlays.removeAll { $0 === old }
-                self.animating = false
-                if self.isReady { self.reveal() }
+                self.setEdgeShadow(on: webView, false)
+                self.clearExtras()
             }
+            // Kept for the way back.
+            backStack.append(old)
+            if backStack.count > maxBackStack { backStack.removeFirst() }
 
         case .pop:
             let below = backStack.popLast() ?? placeholder(background: background, frame: webView.frame)
-            below.frame = webView.frame
-            let dim = dimView(over: below)
-            dim.alpha = 0.12
-            container.addSubview(below)
-            container.addSubview(old)
-            addEdgeShadow(to: old)
-            if let tabBar { container.addSubview(tabBar) }
-            overlays = [below, old] + (tabBar.map { [$0] } ?? [])
-            below.transform = CGAffineTransform(translationX: -width * 0.3, y: 0)
-            animating = true
-            slide {
-                old.transform = CGAffineTransform(translationX: width, y: 0)
-                below.transform = .identity
-                dim.alpha = 0
-            } completion: { [weak self] in
-                guard let self else { return }
-                dim.removeFromSuperview()
-                old.removeFromSuperview()
-                self.overlays.removeAll { $0 === old }
-                self.animating = false
-                if self.isReady { self.reveal() }
-            }
+            let dim = layOutPop(page: old, below: below)
+            finishPop(page: old, below: below, dim: dim, velocity: 0)
 
         case .tab:
-            // Hold the old screen briefly; if the new one is slow, fade to a
-            // blank page (with the tab bar) so the tap visibly did something.
-            let page = placeholder(background: background, frame: webView.frame)
-            page.alpha = 0
-            container.addSubview(old)
-            container.addSubview(page)
-            if let tabBar { container.addSubview(tabBar) }
-            overlays = [old, page] + (tabBar.map { [$0] } ?? [])
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-                guard let self, self.currentID == id, !self.isReady else { return }
-                UIView.animate(withDuration: 0.15) { page.alpha = 1 }
+            backStack.removeAll()
+            if let from { tabPictures[from] = old }
+            if let to, let picture = tabPictures[to] {
+                picture.transform = .identity
+                picture.frame = webView.frame
+                picture.alpha = 1
+                container.insertSubview(picture, aboveSubview: webView)
+                covers = [picture]
+            } else {
+                // First visit. Hold the old screen briefly; if the new one is
+                // slow, show a blank page so the tap visibly did something.
+                let blank = placeholder(background: background, frame: webView.frame)
+                blank.alpha = 0
+                container.insertSubview(old, aboveSubview: webView)
+                container.insertSubview(blank, aboveSubview: old)
+                covers = [old, blank]
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                    guard let self, self.currentID == id, !self.isReady else { return }
+                    UIView.animate(withDuration: 0.12) { blank.alpha = 1 }
+                }
             }
 
         case .swipe:
             break
         }
-
-        // Never leave the screen covered.
-        let work = DispatchWorkItem { [weak self] in self?.ready(id: id) }
-        timeout = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
+        neverLeaveCovered()
     }
 
-    /// The new page has drawn: fade the covers away (after the slide, if it's
-    /// still running).
+    /// The new page has drawn.
     func ready(id: Int) {
         guard id == currentID, !isReady else { return }
         isReady = true
-        timeout?.cancel()
-        if !animating { reveal() }
+        // Going back, the picture underneath is what's about to be there:
+        // no need to swap it while things move.
+        if animator == nil || covers.first?.superview is WKWebView { reveal() }
     }
 
     private func reveal() {
-        guard !revealing else { return }
-        revealing = true
-        let views = overlays
-        overlays = []
+        timeout?.cancel()
+        let views = covers
+        covers = []
         UIView.animate(withDuration: fadeDuration, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
             views.forEach { $0.alpha = 0 }
         } completion: { _ in
-            views.forEach { $0.removeFromSuperview(); $0.alpha = 1 }
+            // (Unless it's in use again already.)
+            for view in views where !self.covers.contains(view) {
+                view.removeFromSuperview()
+                view.alpha = 1
+            }
         }
     }
 
     /// A new transition started before the last one ended: end it at once.
     private func finishNow() {
         timeout?.cancel()
-        for view in overlays {
+        if let animator {
+            self.animator = nil
+            animator.stopAnimation(true)
+        }
+        if let webView = container?.webView {
+            webView.transform = .identity
+            setEdgeShadow(on: webView, false)
+        }
+        for view in covers {
             view.layer.removeAllAnimations()
             view.removeFromSuperview()
+            view.alpha = 1
         }
-        overlays = []
-        animating = false
+        covers = []
+        clearExtras()
+        swipe = nil
+        swipeAwaitsPage = false
         currentID = -1
+    }
+
+    private func clearExtras() {
+        for view in extras {
+            view.removeFromSuperview()
+            view.transform = .identity
+        }
+        extras = []
+    }
+
+    private func neverLeaveCovered() {
+        timeout?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.isReady = true
+            self.swipeAwaitsPage = false
+            if self.animator == nil { self.reveal() }
+        }
+        timeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
+    }
+
+    // MARK: - Going back
+
+    /// The current page over the one below it, over the web view.
+    private func layOutPop(page: UIView, below: UIView) -> UIView {
+        guard let container else { return UIView() }
+        let webView = container.webView
+        below.transform = .identity
+        below.frame = webView.frame
+        below.alpha = 1
+        let dim = dimView(over: below)
+        dim.alpha = 0.12
+        container.insertSubview(below, aboveSubview: webView)
+        container.insertSubview(page, aboveSubview: below)
+        setEdgeShadow(on: page, true)
+        below.transform = CGAffineTransform(translationX: -container.bounds.width * 0.3, y: 0)
+        covers = [below]
+        extras = [page, dim]
+        return dim
+    }
+
+    private func finishPop(page: UIView, below: UIView, dim: UIView, velocity: CGFloat) {
+        guard let width = container?.bounds.width else { return }
+        let left = max(1, width - page.transform.tx)
+        animate(slideDuration, velocity: velocity / left) {
+            page.transform = CGAffineTransform(translationX: width, y: 0)
+            below.transform = .identity
+            dim.alpha = 0
+        } completion: { [weak self] in
+            guard let self else { return }
+            self.clearExtras()
+            if self.isReady { self.reveal() }
+        }
+    }
+
+    func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+        // One thing at a time.
+        animator == nil && swipe == nil && !swipeAwaitsPage
+    }
+
+    /// The page's own scrolling and taps give way to the edge swipe.
+    func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+        other is UIPanGestureRecognizer
+    }
+
+    @objc private func edgePanned(_ pan: UIScreenEdgePanGestureRecognizer) {
+        guard let container else { return }
+        let width = container.bounds.width
+        let moved = max(0, pan.translation(in: container).x)
+        switch pan.state {
+        case .began:
+            finishNow()
+            guard let page = container.webView.snapshotView(afterScreenUpdates: false) else { return }
+            page.frame = container.webView.frame
+            let kept = backStack.last
+            let below = kept ?? placeholder(background: container.backgroundColor ?? .systemBackground, frame: container.webView.frame)
+            swipe = (page, below, layOutPop(page: page, below: below), kept != nil)
+        case .changed:
+            guard let swipe else { return }
+            swipe.page.transform = CGAffineTransform(translationX: moved, y: 0)
+            swipe.below.transform = CGAffineTransform(translationX: -(width - moved) * 0.3, y: 0)
+            swipe.dim.alpha = 0.12 * (1 - moved / width)
+        case .ended, .cancelled, .failed:
+            guard let swipe else { return }
+            self.swipe = nil
+            let speed = pan.velocity(in: container).x
+            if pan.state == .ended, moved + speed * 0.2 > width * 0.5 {
+                if swipe.fromStack { backStack.removeLast() }
+                isReady = false
+                swipeAwaitsPage = true
+                container.webView.callAsyncJavaScript("window.__ffSwipeBack()", arguments: [:], in: nil, in: .page)
+                finishPop(page: swipe.page, below: swipe.below, dim: swipe.dim, velocity: speed)
+                neverLeaveCovered()
+            } else {
+                animate(0.3) {
+                    swipe.page.transform = .identity
+                    swipe.below.transform = CGAffineTransform(translationX: -width * 0.3, y: 0)
+                    swipe.dim.alpha = 0.12
+                } completion: { [weak self] in
+                    self?.finishNow()
+                }
+            }
+        default:
+            break
+        }
     }
 
     // MARK: - Pieces
 
-    private func slide(_ animations: @escaping () -> Void, completion: @escaping () -> Void) {
-        let animator = UIViewPropertyAnimator(duration: slideDuration, timingParameters: UISpringTimingParameters(dampingRatio: 1))
+    private func animate(_ duration: TimeInterval, velocity: CGFloat = 0, _ animations: @escaping () -> Void, completion: @escaping () -> Void) {
+        let timing = UISpringTimingParameters(dampingRatio: 1, initialVelocity: CGVector(dx: max(0, velocity), dy: 0))
+        let animator = UIViewPropertyAnimator(duration: duration, timingParameters: timing)
         animator.addAnimations(animations)
-        animator.addCompletion { _ in completion() }
+        animator.addCompletion { [weak self] _ in
+            self?.animator = nil
+            completion()
+        }
+        self.animator = animator
         animator.startAnimation()
     }
 
@@ -264,12 +400,12 @@ final class ScreenTransitions {
         return dim
     }
 
-    private func addEdgeShadow(to view: UIView) {
+    private func setEdgeShadow(on view: UIView, _ on: Bool) {
         view.layer.shadowColor = UIColor.black.cgColor
-        view.layer.shadowOpacity = 0.18
+        view.layer.shadowOpacity = on ? 0.18 : 0
         view.layer.shadowRadius = 10
         view.layer.shadowOffset = CGSize(width: -3, height: 0)
-        view.layer.shadowPath = UIBezierPath(rect: view.bounds).cgPath
+        view.layer.shadowPath = on ? UIBezierPath(rect: view.bounds).cgPath : nil
     }
 }
 

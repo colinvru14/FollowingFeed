@@ -36,7 +36,7 @@ struct FeedView: UIViewRepresentable {
         webView.removeKeyboardAccessoryBar()
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
-        webView.allowsBackForwardNavigationGestures = true
+        // Swiping back is ours, except in stories (see ScreenTransitions).
         webView.isInspectable = true // debug from Safari on your Mac: Develop > iPhone > Following
         // App, not website: no link-preview popups on long press, and no
         // white flash behind the page while it loads (in dark mode too).
@@ -126,13 +126,14 @@ struct FeedView: UIViewRepresentable {
                 if let json = message.body as? String,
                    let state = try? JSONDecoder().decode(NativeBarState.self, from: Data(json.utf8)) {
                     nativeBars?.update(state)
+                    transitions?.backSwipe = state.backSwipe
                 }
             default: break
             }
         }
 
         /// From inject.js: {"type": "start", "id": 3, "kind": "push", "bg": [r, g, b],
-        /// "nav": [x, y, w, h] or null}, then {"type": "ready", "id": 3}.
+        /// "from": "home" or null, "to": "profile" or null}, then {"type": "ready", "id": 3}.
         private func navigation(_ message: WKScriptMessage) {
             guard let json = message.body as? String,
                   let dict = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
@@ -143,11 +144,7 @@ struct FeedView: UIViewRepresentable {
             if let rgb = dict["bg"] as? [Double], rgb.count == 3 {
                 background = UIColor(red: rgb[0] / 255, green: rgb[1] / 255, blue: rgb[2] / 255, alpha: 1)
             }
-            var navRect: CGRect?
-            if let r = dict["nav"] as? [Double], r.count == 4 {
-                navRect = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
-            }
-            transitions?.start(id: id, kind: kind, background: background, navRect: navRect)
+            transitions?.start(id: id, kind: kind, background: background, from: dict["from"] as? String, to: dict["to"] as? String)
         }
 
         /// From inject.js: {"top": [r, g, b] or null, "bottom": [r, g, b] or null}.

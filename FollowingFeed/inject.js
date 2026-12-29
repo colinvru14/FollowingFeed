@@ -413,6 +413,7 @@
       const from = location.pathname;
       if (method === 'pushState') rememberScroll();
       const result = original.apply(this, args);
+      markSearchPage(); // before the new screen is drawn, not after
       if (method === 'pushState') screenChange(from, 'push');
       syncFriendsAttr();
       noteNavigation();
@@ -422,6 +423,7 @@
     };
   }
   addEventListener('popstate', () => {
+    markSearchPage();
     screenChange(pathSeen, 'pop');
     restoreProfileScroll();
     syncFriendsAttr();
@@ -429,7 +431,7 @@
     coverStoryExit();
     setTimeout(checkRoute, 0); // after Instagram's own handler
   });
-  setInterval(() => { checkRoute(); updateFriends(); updateTray(); reportBarColors(); }, 1000);
+  setInterval(() => { checkRoute(); if (moving()) return; updateFriends(); updateTray(); reportBarColors(); }, 1000);
   checkRoute();
 
   // ---- 3. Hide suggested posts, ads and app nags ----------------------------
@@ -937,13 +939,57 @@
       // Unseen first, keeping Instagram's order within each group.
       storyTray = [...items.filter((i) => !i.seen), ...items.filter((i) => i.seen)];
       trayFetchedAt = Date.now();
-      document.getElementById('ff-stories')?.remove();
-      renderTray();
+      const row = document.getElementById('ff-stories');
+      if (row) fillTray(row);
+      else renderTray();
     } catch (_) {
       // Endpoint changed or offline: just no stories row.
     } finally {
       trayLoading = false;
     }
+  }
+
+  // People's circles are kept and reused, so their photos don't have to load
+  // again each time the row is put back or its order changes.
+  const storyCircles = new Map();
+  function storyCircle(s) {
+    const known = storyCircles.get(s.username);
+    if (known) return known;
+    const a = document.createElement('a');
+    a.href = `/stories/${encodeURIComponent(s.username)}/`;
+    a.addEventListener('click', (e) => {
+      // Play order is fixed when you tap: the row refreshes in the background
+      // (e.g. during the split second the viewer exits between people) and
+      // must not reshuffle the people you're playing through.
+      saveQueue();
+      // Open in-page via Instagram's router: no reload, no "View as" prompt.
+      if (!findRouter()) return; // fall back to the plain link
+      e.preventDefault();
+      openStories(s.username, { replace: false });
+    });
+    const ring = document.createElement('div');
+    ring.className = 'ff-ring';
+    const img = document.createElement('img');
+    img.src = s.pic;
+    img.alt = '';
+    ring.appendChild(img);
+    const name = document.createElement('span');
+    name.textContent = s.username;
+    a.append(ring, name);
+    storyCircles.set(s.username, a);
+    return a;
+  }
+  function fillTray(row) {
+    const circles = storyTray.map((s) => {
+      const a = storyCircle(s);
+      a.className = s.seen ? 'ff-seen' : '';
+      return a;
+    });
+    if (circles.length === row.children.length && circles.every((a, i) => a === row.children[i])) return;
+    const at = row.scrollLeft;
+    row.replaceChildren(...circles);
+    row.scrollLeft = at;
+    for (const name of [...storyCircles.keys()]) if (!storyTray.some((s) => s.username === name)) storyCircles.delete(name);
   }
 
   function renderTray() {
@@ -959,32 +1005,7 @@
     const row = document.createElement('div');
     row.id = 'ff-stories';
     row.style.setProperty('--ff-bg', bg || '#fff');
-    for (const s of storyTray) {
-      const a = document.createElement('a');
-      a.href = `/stories/${encodeURIComponent(s.username)}/`;
-      a.addEventListener('click', (e) => {
-        // Play order is fixed when you tap: the row refreshes in the background
-        // (e.g. during the split second the viewer exits between people) and
-        // must not reshuffle the people you're playing through.
-        saveQueue();
-        // Open in-page via Instagram's router: no reload, no "View as" prompt.
-        if (!findRouter()) return; // fall back to the plain link
-        e.preventDefault();
-        openStories(s.username, { replace: false });
-      });
-      if (s.seen) a.className = 'ff-seen';
-      const ring = document.createElement('div');
-      ring.className = 'ff-ring';
-      const img = document.createElement('img');
-      img.src = s.pic;
-      img.alt = '';
-      img.loading = 'lazy';
-      ring.appendChild(img);
-      const name = document.createElement('span');
-      name.textContent = s.username;
-      a.append(ring, name);
-      row.appendChild(a);
-    }
+    fillTray(row);
     // Stories row goes above the Following/Friends tabs.
     const tabs = document.getElementById('ff-tabbar');
     list.parentElement.insertBefore(row, tabs && tabs.parentElement === list.parentElement ? tabs : list);
@@ -996,7 +1017,7 @@
     // Refetch whenever you come back to the feed, so stories you just watched
     // move to the end and lose their ring.
     if (onFeed && (!wasOnFeed || !storyTray || Date.now() - trayFetchedAt > 5 * 60000)) fetchTray();
-    else if (onFeed) renderTray();
+    if (onFeed) renderTray(); // what we know already; the new list updates it
     wasOnFeed = onFeed;
   }
 
@@ -2434,14 +2455,6 @@
     }
     return null;
   }
-  function tabBarRect() {
-    if (document.querySelector('[data-ff-native="tabs"]')) return null; // Apple's bar stays put by itself
-    const link = document.querySelector('a[href="/explore/"], a[href^="/direct/inbox"]');
-    const bar = link && bottomBarOf(link);
-    if (!bar) return null;
-    const r = bar.getBoundingClientRect();
-    return [r.left, r.top, r.width, r.height];
-  }
   function pageColor() {
     for (const el of [document.body, document.documentElement]) {
       const m = el && /rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)/.exec(getComputedStyle(el).backgroundColor);
@@ -2458,7 +2471,80 @@
     if (t && t.clientX < 24) edgeTouchAt = Date.now(); // iOS's swipe-back
   }, { capture: true, passive: true });
 
+  // How many screens you've opened on top of the tab's first one.
+  let depth = 0;
+  // The tab this is the first screen of, or null.
+  function tabRoot(path) {
+    if (path === '/') return 'home';
+    if (path === '/explore/') return 'search';
+    if (path === '/direct/inbox/') return 'messages';
+    return lastLinks.profile && path === lastLinks.profile ? 'profile' : null;
+  }
+  // The app followed your swipe from the edge and is showing the last screen.
+  let swipedBackAt = 0;
+  window.__ffSwipeBack = () => {
+    swipedBackAt = Date.now();
+    haptic('light');
+    history.back();
+    // Nowhere else to go, or the same screen again: just show it.
+    setTimeout(() => {
+      if (!swipedBackAt) return;
+      swipedBackAt = 0;
+      const id = ++navSeq;
+      native('ffNav', JSON.stringify({ type: 'start', id, kind: 'swipe', bg: pageColor() }));
+      native('ffNav', JSON.stringify({ type: 'ready', id }));
+    }, 1500);
+  };
+
+  // Start loading what a link leads to while your finger is still on it (but
+  // not when it's the start of a scroll).
+  const warmed = new Map();
+  let warmTimer = 0;
+  function warm(link) {
+    const url = new URL(link.href, location.origin);
+    const path = url.pathname;
+    if (url.origin !== location.origin || path === location.pathname || path === '/' || /^\/(stories|reels|explore)\//.test(path)) return;
+    if (Date.now() - (warmed.get(path) || 0) < 60000) return;
+    const r = findRouter();
+    if (!r || typeof r.prefetchRouteQueries !== 'function') return;
+    warmed.set(path, Date.now());
+    try { r.prefetchRouteQueries(path + url.search); } catch (_) {}
+  }
+  addEventListener('touchstart', (e) => {
+    clearTimeout(warmTimer);
+    const link = e.touches.length === 1 && e.target instanceof Element && e.target.closest('a[href]');
+    if (link) warmTimer = setTimeout(() => warm(link), 45);
+  }, { capture: true, passive: true });
+  addEventListener('touchmove', () => clearTimeout(warmTimer), { capture: true, passive: true });
+
   let navSeq = 0;
+  // Instagram sometimes leaves a profile you open scrolled as far as the
+  // screen you came from. Hold it at the top until it settles or you touch it.
+  function startAtTop(path) {
+    const from = document.querySelector('main')?.firstElementChild;
+    const t0 = Date.now();
+    let drawnAt = 0;
+    let stop = false;
+    const touched = () => { stop = true; };
+    const step = () => {
+      if (!drawnAt && pageProfileTabs() && document.querySelector('main')?.firstElementChild !== from) {
+        drawnAt = Date.now();
+        // From here on, a touch is on the new screen.
+        addEventListener('touchstart', touched, { capture: true, passive: true });
+      }
+      if (stop || location.pathname !== path || Date.now() - t0 > 6000 || (drawnAt && Date.now() - drawnAt > 800)) {
+        return removeEventListener('touchstart', touched, true);
+      }
+      if (drawnAt && scrollY > 0) window.scrollTo(0, 0);
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
+  // While a new screen is being put up, the page has enough to do: our own
+  // looking around waits until it's there.
+  let movingUntil = 0;
+  const moving = () => Date.now() < movingUntil;
   function screenChange(from, kind) {
     const to = location.pathname;
     if (to === from) return; // same screen (e.g. only the query changed)
@@ -2472,10 +2558,18 @@
     if (kind === 'push' && recentTap && lastTap.back) kind = 'pop';
     // Back by iOS's edge swipe: it animated already. A Back tap near the
     // edge is still a tap (it comes with a click).
-    if (kind === 'pop' && !recentTap && Date.now() - edgeTouchAt < 2000) kind = 'swipe';
+    const ours = kind === 'pop' && Date.now() - swipedBackAt < 2000;
+    if (ours || (kind === 'pop' && !recentTap && Date.now() - edgeTouchAt < 2000)) kind = 'swipe';
+    swipedBackAt = 0;
+    depth = kind === 'tab' ? 0 : Math.max(0, depth + (kind === 'push' ? 1 : -1));
     const id = ++navSeq;
-    native('ffNav', JSON.stringify({ type: 'start', id, kind, bg: pageColor(), nav: tabBarRect() }));
-    if (kind !== 'swipe') whenScreenDrawn(id);
+    native('ffNav', JSON.stringify({
+      type: 'start', id, kind, bg: pageColor(),
+      from: scrollY < 4 ? tabRoot(from) : null, to: kind === 'tab' ? tabRoot(to) : null,
+    }));
+    if (kind === 'push' && profileOf(to)) startAtTop(to);
+    if (ours || kind !== 'swipe') { movingUntil = Date.now() + 3600; whenScreenDrawn(id); }
+    else nativeBarsSoon();
   }
 
   // Instagram keeps the old screen up until the new one is ready, then
@@ -2494,15 +2588,27 @@
     if (root) mo.observe(root, { childList: true, subtree: true });
     const done = () => {
       mo.disconnect();
+      movingUntil = 0;
+      scan(); // hide what shouldn't be seen before it's shown
       reportNativeBars();
       // Two frames: the new screen has been painted before the cover lifts.
       requestAnimationFrame(() => requestAnimationFrame(() => native('ffNav', JSON.stringify({ type: 'ready', id }))));
+    };
+    // On the feed, our own parts (stories, tabs, Friends) belong to it.
+    const complete = () => {
+      if (!onFollowingFeed()) return true;
+      if (!document.querySelector('main article:not(.ff-post)')) return false;
+      updateFriends();
+      updateTray();
+      return !!document.getElementById('ff-tabbar') && (!storyTray || !storyTray.length || !!document.getElementById('ff-stories'));
     };
     const check = () => {
       if (id !== navSeq) return mo.disconnect();
       const m = document.querySelector('main');
       if (restoringScroll && performance.now() - t0 < 2500) return requestAnimationFrame(check);
-      if (m !== main0 || (m && m.firstElementChild !== first0) || bigAdd || performance.now() - t0 > 3500) return done();
+      if (m !== main0 || (m && m.firstElementChild !== first0) || bigAdd || performance.now() - t0 > 3500) {
+        if (performance.now() - t0 > 2500 || complete()) return done();
+      }
       requestAnimationFrame(check);
     };
     requestAnimationFrame(check);
@@ -2842,7 +2948,8 @@
     markNative('switch', feedSwitch ? el : null);
     markNative('profile', profile ? profile.list : null);
 
-    const state = JSON.stringify({ tabs, selected: lastSelected, tabsVisible, feedSwitch, profileTabs });
+    const state = JSON.stringify({ tabs, selected: lastSelected, tabsVisible, feedSwitch, profileTabs,
+      backSwipe: inStory ? 'web' : depth > 0 || !tabRoot(location.pathname) ? 'own' : 'none' });
     if (state === lastNativeBars) return;
     lastNativeBars = state;
     native('ffNativeBars', state);
@@ -2851,10 +2958,10 @@
   function nativeBarsSoon() {
     if (nativeBarsDue) return;
     nativeBarsDue = true;
-    setTimeout(() => { nativeBarsDue = false; reportNativeBars(); }, 80);
+    setTimeout(() => { nativeBarsDue = false; if (!moving()) reportNativeBars(); }, 80);
   }
   for (const type of ['focusin', 'focusout', 'resize']) addEventListener(type, () => setTimeout(nativeBarsSoon, 110));
-  setInterval(reportNativeBars, 1000);
+  setInterval(() => { if (!moving()) reportNativeBars(); }, 1000);
 
   window.__ffOpenTab = (kind) => {
     const found = pageTabs();
@@ -3239,6 +3346,12 @@
     const found = headerButtons[id] && headerButtons[id].button.isConnected ? headerButtons[id] : pageHeaderButtons()[id];
     if (!found) return;
     haptic('light');
+    // Really go back, where we know there's a screen to go back to: some of
+    // Instagram's Back buttons open the previous page anew instead.
+    if (id === 'back' && depth > 0) {
+      lastTap = { at: Date.now(), tab: false, back: true };
+      return history.back();
+    }
     if (id === 'create') creatingUntil = Date.now() + 4000;
     found.button.click();
   };
@@ -3340,6 +3453,7 @@
     setTimeout(() => {
       pending = false;
       lockReelViewers();
+      if (moving()) return; // again once the screen is up
       reportBarColors();
       updateFriends();
       updateTray();
