@@ -1,4 +1,3 @@
-import SafariServices
 import UIKit
 import WebKit
 
@@ -58,17 +57,6 @@ enum NativeMenus {
         if cancellable { alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completion(false) }) }
         alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completion(true) })
         presenter.present(alert, animated: true)
-    }
-
-    /// A link that leaves Instagram: its own app if you have one for it (YouTube,
-    /// Maps…), otherwise Apple's in-app Safari.
-    static func open(_ url: URL, over webView: WKWebView) {
-        guard ["http", "https"].contains(url.scheme?.lowercased()) else { return }
-        UIApplication.shared.open(url, options: [.universalLinksOnly: true]) { opened in
-            if opened { return }
-            guard let presenter = presenter(for: webView) else { return UIApplication.shared.open(url) }
-            presenter.present(SFSafariViewController(url: url), animated: true)
-        }
     }
 
     /// The front-most screen, unless it's already busy with a menu or alert.

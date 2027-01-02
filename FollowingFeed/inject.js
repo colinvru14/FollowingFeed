@@ -2132,6 +2132,11 @@
     if (friendsView) return friendsView;
     friendsView = document.createElement('div');
     friendsView.id = 'ff-friends-view';
+    // After every screen change, Instagram's speed statistics measure each thing
+    // added to the page. Measuring our off-screen cards (content-visibility)
+    // lays the page out again every time, which froze the app for many seconds
+    // on coming back to Friends. This is Instagram's own mark for "skip this".
+    friendsView.setAttribute('data-visualcompletion', 'ignore');
     friendsList = document.createElement('div');
     friendsList.id = 'ff-friends-list';
     friendsList.append(...friendsFeed.posts.map(friendPostCard));
@@ -2579,6 +2584,18 @@
     const first0 = main0 && main0.firstElementChild;
     const t0 = performance.now();
     let bigAdd = false;
+    // Some screens are only covered by the next one, not replaced (the list of
+    // chats, under a chat). Going back adds nothing to the page: what was in
+    // the middle of the screen goes, and something else is there.
+    const middle = () => document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+    const middle0 = middle();
+    const uncoveredOld = () => {
+      if (!middle0 || (middle0.isConnected && middle0.getClientRects().length)) return false;
+      const now = middle();
+      if (!now || now === document.body || now === document.documentElement) return false;
+      const m = document.querySelector('main'); // (chats have none)
+      return !m || (now !== m && m.contains(now));
+    };
     const root = main0 || document.body;
     const mo = new MutationObserver((records) => {
       for (const rec of records) for (const n of rec.addedNodes) {
@@ -2606,7 +2623,7 @@
       if (id !== navSeq) return mo.disconnect();
       const m = document.querySelector('main');
       if (restoringScroll && performance.now() - t0 < 2500) return requestAnimationFrame(check);
-      if (m !== main0 || (m && m.firstElementChild !== first0) || bigAdd || performance.now() - t0 > 3500) {
+      if (m !== main0 || (m && m.firstElementChild !== first0) || bigAdd || uncoveredOld() || performance.now() - t0 > 3500) {
         if (performance.now() - t0 > 2500 || complete()) return done();
       }
       requestAnimationFrame(check);

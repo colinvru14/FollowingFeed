@@ -71,6 +71,17 @@ struct FeedView: UIViewRepresentable {
         return allowedHostSuffixes.contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
+    /// Instagram wraps links to other sites in its own address, like
+    /// l.instagram.com/?u=<the real one>&e=…. Returns the real one.
+    static func unwrapped(_ url: URL) -> URL {
+        guard let host = url.host?.lowercased(),
+              ["l.instagram.com", "lm.instagram.com", "l.facebook.com", "lm.facebook.com"].contains(host),
+              let real = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "u" })?.value,
+              let target = URL(string: real), ["http", "https"].contains(target.scheme?.lowercased()), target.host != nil
+        else { return url }
+        return target
+    }
+
     /// Pages we never want to land on: the Reels tab, Explore sub-pages (tags, locations),
     /// and the algorithmic home feed. /explore/ and /explore/search/ stay reachable for
     /// search; inject.js hides their post grid.
@@ -194,6 +205,14 @@ struct FeedView: UIViewRepresentable {
                 return decisionHandler(.cancel)
             }
 
+            // A wrapped link: on to where it leads, in Safari or here.
+            let target = FeedView.unwrapped(url)
+            if target != url {
+                decisionHandler(.cancel)
+                follow(target, in: webView)
+                return
+            }
+
             if FeedView.isBlocked(url) {
                 decisionHandler(.cancel)
                 webView.load(URLRequest(url: FeedView.home))
@@ -201,23 +220,32 @@ struct FeedView: UIViewRepresentable {
             }
 
             if !FeedView.isAllowed(url) {
-                NativeMenus.open(url, over: webView)
+                UIApplication.shared.open(url)
                 return decisionHandler(.cancel)
             }
 
             decisionHandler(.allow)
         }
 
-        // Links with target="_blank": keep Instagram in-app, everything else gets a Safari sheet.
+        // Links with target="_blank": keep Instagram in-app, everything else opens in Safari.
         func webView(_ webView: WKWebView,
                      createWebViewWith configuration: WKWebViewConfiguration,
                      for action: WKNavigationAction,
                      windowFeatures: WKWindowFeatures) -> WKWebView? {
             if let url = action.request.url {
-                if FeedView.isAllowed(url) { webView.load(URLRequest(url: url)) }
-                else { NativeMenus.open(url, over: webView) }
+                follow(FeedView.unwrapped(url), in: webView)
             }
             return nil
+        }
+
+        /// Instagram's own pages open here. Other sites open in Safari, or in
+        /// their own app if you have it (YouTube, Maps…).
+        private func follow(_ url: URL, in webView: WKWebView) {
+            if FeedView.isAllowed(url) {
+                webView.load(URLRequest(url: url))
+            } else if ["http", "https"].contains(url.scheme?.lowercased()) {
+                UIApplication.shared.open(url)
+            }
         }
 
         func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
